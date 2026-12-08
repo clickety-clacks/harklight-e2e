@@ -68,7 +68,7 @@ What a run does:
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
    the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent` and not
    counted. The summary marks each part as tested only when a leg that exercises it
-   actually ran its suite.
+   ran at least one test.
 
 The report job ends red when the run did not pass. Nothing else depends on it: these workflows are not
 required checks anywhere.
