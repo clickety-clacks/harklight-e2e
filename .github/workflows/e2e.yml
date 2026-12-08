@@ -140,7 +140,6 @@ jobs:
         with:
           name: mac-server
           path: mac-server.tar.gz
-          retention-days: 1
 
   mac-leg:
     needs: [resolve, mac-server]

@@ -33,7 +33,7 @@ finish() {
       schema: 1, leg: e.LEG, suite: legDef.suite, repository: legDef.repository, runs_on: legDef.runs_on,
       suite_ref: legDef.suite_ref, suite_commit: e.SUITE_COMMIT || null, status: e.STATUS, detail: e.DETAIL,
       exit_code: e.EXIT_CODE === "null" ? null : Number(e.EXIT_CODE), server: parse(e.SERVER_JSON),
-      agent: parse(e.AGENT_JSON), fixture_from: e.FIXTURE_FROM || null,
+      agent: parse(e.AGENT_JSON), fixture_from: e.FIXTURE_FROM || null, note: legDef.note ?? null,
       result: fs.existsSync(`${e.OUT}/result/result.json`) ? "result/result.json" : null,
     }, null, 2) + "\n");' "$tuple"
   echo "LEG $leg $status $detail"
@@ -80,7 +80,7 @@ if [[ $(L stack) == true ]]; then
   stage="fetch fixture"
   current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
     || { fail "could not resolve the latest Server release"; exit; }
-  if [[ $current_tag == "$server_tag" ]]; then current_pkg=$server_pkg; else
+  if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$server_pkg; else
     current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
       || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
   fi
