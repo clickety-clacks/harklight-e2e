@@ -1,9 +1,6 @@
 """Helpers the adapter suites share: read the C2 options and write result.json (contract C2)."""
 import argparse, datetime, json, os, subprocess, sys
 
-AREAS = json.load(open(os.path.join(os.path.dirname(__file__), "..", "contracts", "areas.json")))["areas"]
-
-
 def options():
     p = argparse.ArgumentParser()
     p.add_argument("--stack", required=True)
@@ -85,8 +82,3 @@ def fetch(part, tag, dest, log):
     with open(log, "a") as f:
         p = subprocess.run([f"{lib}/fetch.sh", part, tag, dest], stdout=subprocess.PIPE, stderr=f, text=True)
     return json.loads(p.stdout)["file"] if p.returncode == 0 else None
-
-
-def fail_exit(msg):
-    print(msg, file=sys.stderr)
-    sys.exit(2)

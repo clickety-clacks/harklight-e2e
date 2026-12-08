@@ -32,12 +32,15 @@ README.
 | `HARKLIGHT_E2E_AGENT` | Path to the `harklight-agent` binary under test, for identities the suite enrols itself. Identities already in `stack.json` carry their own `agent` path |
 | `HARKLIGHT_E2E_WEB_VERSION` | The Web commit under test: a Web candidate, or the Web bundled in the Server under test. For the report; a suite needs it only if it records `versions.web` |
 | `HARKLIGHT_E2E_SERVER_PACKAGE` | Path to the Server package under test (the checksum-verified `.tar.gz`), for suites that bring up Servers of their own |
-| `HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE` | Path to the Server release before the current one (checksum-verified `.tar.gz`), for install and upgrade journeys |
+| `HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE` | Path to the Server release that the Server under test replaces (checksum-verified `.tar.gz`): the current release when the Server under test is a newer candidate, otherwise the release before the current one. For install and upgrade journeys. Empty if it could not be fetched; a journey that needs it then reports `not_run` |
 | `HARKLIGHT_E2E_AGENT_PACKAGE` | Path to the Agent release archive under test (checksum-verified `.tar.gz`; `HARKLIGHT_E2E_AGENT` is the binary inside it) |
 | `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
 
 **Who owns the stack.** The runner starts the stack (`up`) before the call and removes it (`down`)
 after. The suite may change it through the fixture's verbs while it runs, but does not call `down`.
+The exception is the runner's own adapter legs in this repository (`suites/`), which wrap existing
+checks that start their own Servers: the runner starts no stack for them, and the `--stack` path it
+passes does not exist.
 
 ## Output: `<out>/result.json`
 

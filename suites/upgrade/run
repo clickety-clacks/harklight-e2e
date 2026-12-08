@@ -29,8 +29,9 @@ evidence = os.path.join(a.out, "evidence")
 UP1 = "UP-01 Server store upgrade 0.1.49 -> 0.2.16 -> candidate keeps the history (inventory)"
 UP2 = "UP-02 Web shows the upgraded history: Inbox, Replied answer and Chat"
 rows = [c2.row(UP1, ["upgrade"]), c2.row(UP2, ["upgrade"])]
-res = c2.Result(a, "upgrade", {"server": server.get("version")}, {"main": {"version": server.get("version"),
-                "package_sha256": None, "source_commit": c2.head()}}, rows)
+web_commit = json.load(open("priv/harklight-web/manifest.json"))["source_commit"]
+res = c2.Result(a, "upgrade", {"server": server.get("version"), "web": web_commit}, {"main": {"version": server.get("version"),
+                "package_sha256": None, "source_commit": None}}, rows)
 
 
 def stop(detail):
@@ -52,10 +53,16 @@ for version in ("0.1.49", "0.2.16"):
         stop(f"could not unpack Server {version}")
 if c2.sh(["tar", "-xzf", os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], "-C", packages], log):
     stop("could not unpack the Server under test")
+for name in os.listdir(packages):
+    info = os.path.join(packages, name, "BUILD_INFO")
+    if name.startswith("harklight-server-") and os.path.exists(info):
+        for line in open(info):
+            if line.startswith("source_commit="):
+                res.doc["servers"]["main"]["source_commit"] = line.split("=", 1)[1].strip()
+res.write()
 
 # The Web runner from the commit bundled in this Server (priv/harklight-web/manifest.json), as the
 # history workflow does.
-web_commit = json.load(open("priv/harklight-web/manifest.json"))["source_commit"]
 web = os.path.join(work, "web")
 steps = [["git", "clone", "-q", "https://github.com/clickety-clacks/harklight-web", web],
          ["git", "-C", web, "checkout", "-q", web_commit],
@@ -96,8 +103,9 @@ subprocess.run(["sudo", "rm", "-rf", work])
 order = ["initialize", "upgrade", "serve", "browser-handoff", "web", "release-gate", "passed"]
 reached = order.index(phase) if phase in order else 0
 up1_ok = reached >= order.index("serve")
+# The check runs as one script, so only the whole check's time is known; it goes on the last row reached.
 rows[0].update(status="pass" if up1_ok else "fail", detail="" if up1_ok else f"stopped in phase {phase} (exit {code})",
-               duration_ms=ms, evidence="evidence/")
+               duration_ms=None if up1_ok else ms, evidence="evidence/")
 if not up1_ok:
     rows[1]["detail"] = f"not reached: the upgrade stopped in phase {phase}"
 elif phase == "passed" and code == 0:

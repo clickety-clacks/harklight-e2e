@@ -19,6 +19,7 @@ t = c2.tuple_doc()
 parts = t["parts"]
 work = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "e2e-tightbeam")
 log = os.path.join(a.out, "tightbeam.log")
+shutil.rmtree(work, ignore_errors=True)
 versions = {"server": parts["server"].get("version"), "agent": parts["agent"].get("version"),
             "tightbeam": parts["tightbeam"].get("version")}
 NAME = "TB compatibility harness"
@@ -42,14 +43,19 @@ args = ["--tightbeam-package", package, "--agent-binary", os.environ["HARKLIGHT_
 # An Agent older than the current release may lack the person commands; the current Agent plays the person.
 current_agent = json.loads(subprocess.run(["node", f"{os.environ['HARKLIGHT_E2E_LIB']}/window.mjs", "agent", "--current"],
                                           capture_output=True, text=True).stdout or "[{}]")[0].get("tag")
-if current_agent and current_agent != parts["agent"].get("tag"):
+if not current_agent:
+    stop("could not resolve the current Agent release")
+if current_agent != parts["agent"].get("tag"):
     person = c2.fetch("agent", current_agent, os.path.join(work, "person"), log)
-    if person:
-        subprocess.run(["tar", "-xzf", person, "-C", os.path.dirname(person)])
-        found = subprocess.run(["find", os.path.dirname(person), "-type", "f", "-name", "harklight-agent"],
-                               capture_output=True, text=True).stdout.split()
-        if found:
-            args += ["--person-binary", found[0]]
+    if not person:
+        stop(f"could not fetch the current Agent {current_agent} to act as the person")
+    if c2.sh(["tar", "-xzf", person, "-C", os.path.dirname(person)], log):
+        stop(f"could not unpack the current Agent {current_agent}")
+    found = subprocess.run(["find", os.path.dirname(person), "-type", "f", "-name", "harklight-agent"],
+                           capture_output=True, text=True).stdout.split()
+    if not found:
+        stop(f"no harklight-agent binary in the current Agent {current_agent} package")
+    args += ["--person-binary", found[0]]
 # The harness keeps its whole scratch gateway under --out, so run it in a scratch folder and keep only what
 # Tightbeam's own action keeps: result.json and logs/ (file names made safe for an artifact upload).
 scratch = os.path.join(work, "out")
