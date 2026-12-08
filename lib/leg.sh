@@ -53,8 +53,14 @@ agent_tag=$(q 't.parts.agent.tag')
 agent_json=$("$here/fetch.sh" agent "$agent_tag" "$work/agent" 2>>"$log") || { fail "could not fetch Agent $agent_tag"; exit; }
 tar -xzf "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")" -C "$work/agent" \
   || { fail "could not unpack Agent $agent_tag"; exit; }
+agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")
 agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -u+x | head -1)
 [[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent $agent_tag package"; exit; }
+
+# The Server release before the current one, for suites that install or upgrade from it.
+stage="fetch previous server"
+previous_pkg=$( ("$here/fetch.sh" server previous "$work/previous" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
+  || { fail "could not fetch the previous Server release"; exit; }
 
 if [[ $(L stack) == true ]]; then
   # 3. The stack fixture: from the Server release marked latest, or the Server's main until a release carries it.
@@ -113,7 +119,8 @@ elif [[ ! -x $suite/$entry && -z $adapter ]]; then
   status=error detail="$entry is not executable"
 else
   ( cd "$suite" && HARKLIGHT_E2E_SUITE=$(L suite) HARKLIGHT_E2E_STACK_TOOL=${fixture:-} HARKLIGHT_E2E_AGENT=$agent_bin \
-      HARKLIGHT_E2E_SERVER_PACKAGE=$server_pkg HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
+      HARKLIGHT_E2E_SERVER_PACKAGE=$server_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
+      HARKLIGHT_E2E_AGENT_PACKAGE=$agent_pkg HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
       HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here \
       "$runner" --stack "$root/stack.json" --select "$(q 't.suite_select')" --out "$out/result" ) \
     >"$out/logs/suite.log" 2>&1
