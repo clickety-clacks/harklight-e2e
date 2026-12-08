@@ -67,8 +67,8 @@ What a run does:
    release names), or from `main` while that version has no `e2e/run`.
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
    the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent` and not
-   counted. A part no leg exercises yet is marked "no leg yet", so a green run never names a build it
-   did not test.
+   counted. The summary marks each part as tested only when a leg that exercises it
+   actually ran its suite.
 
 The report job ends red when the run did not pass. Nothing else depends on it: these workflows are not
 required checks anywhere.

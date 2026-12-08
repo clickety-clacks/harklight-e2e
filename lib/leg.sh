@@ -22,7 +22,7 @@ finish() {
   [[ -f $root/stack.json ]] && { python3 "$fixture" down --root "$root" >>"$log" 2>&1 || true; }
   rm -rf "$work"
   STATUS=$status DETAIL=$detail EXIT_CODE=$exit_code LEG=$leg OUT=$out SERVER_JSON=${server_json:-null} \
-  AGENT_JSON=${agent_json:-null} FIXTURE_FROM=${fixture_from:-} SUITE_COMMIT=$([[ -d $suite/.git ]] && git -C "$suite" rev-parse HEAD 2>/dev/null) \
+  AGENT_JSON=${agent_json:-null} FIXTURE_FROM=${fixture_from:-} SUITE_COMMIT=$([[ -d $suite/.git ]] && git -C "$suite" rev-parse --verify -q HEAD) \
   node -e '
     const fs = require("fs"), e = process.env, t = JSON.parse(fs.readFileSync(process.argv[1]));
     const legDef = t.legs.find(l => l.leg === e.LEG) ?? {};
