@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "areas": [
+    "enroll",
+    "send",
+    "answer",
+    "chat",
+    "feed",
+    "files",
+    "inbox",
+    "fyi-progress",
+    "focus-priority",
+    "push",
+    "shared-groups",
+    "mcp",
+    "hosted-account",
+    "hosted-billing",
+    "hosted-onboarding",
+    "upgrade",
+    "install",
+    "tightbeam"
+  ]
+}

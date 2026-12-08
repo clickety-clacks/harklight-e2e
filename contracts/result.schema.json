@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/clickety-clacks/harklight-e2e/contracts/result.schema.json",
+  "title": "Harklight e2e suite result.json, schema 1 (contract C2)",
+  "type": "object",
+  "required": ["schema", "suite", "suite_commit", "select", "versions", "servers", "operations", "passed"],
+  "properties": {
+    "schema": { "const": 1 },
+    "suite": { "type": "string" },
+    "suite_commit": { "type": ["string", "null"] },
+    "select": {
+      "oneOf": [
+        { "const": "all" },
+        { "type": "array", "items": { "$ref": "#/$defs/area" } }
+      ]
+    },
+    "versions": { "type": "object", "additionalProperties": { "type": "string" } },
+    "servers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["version"],
+        "properties": {
+          "version": { "type": "string" },
+          "package_sha256": { "type": ["string", "null"] },
+          "source_commit": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "started_at": { "type": "string" },
+    "finished_at": { "type": ["string", "null"] },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "areas", "status"],
+        "properties": {
+          "name": { "type": "string" },
+          "areas": { "type": "array", "items": { "$ref": "#/$defs/area" } },
+          "status": { "enum": ["pass", "fail", "not_run"] },
+          "detail": { "type": "string" },
+          "duration_ms": { "type": ["integer", "null"] },
+          "evidence": { "type": ["string", "null"] },
+          "stands_in": { "type": "array", "items": { "type": "string" } },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["pass"],
+              "properties": { "pass": { "type": "boolean" }, "detail": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "passed": { "type": "boolean" }
+  },
+  "$defs": {
+    "area": {
+      "enum": ["enroll", "send", "answer", "chat", "feed", "files", "inbox", "fyi-progress", "focus-priority",
+               "push", "shared-groups", "mcp", "hosted-account", "hosted-billing", "hosted-onboarding",
+               "upgrade", "install", "tightbeam"]
+    }
+  }
+}
