@@ -33,6 +33,9 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       legs: ${{ steps.tuple.outputs.legs }}
+      mac_legs: ${{ steps.tuple.outputs.mac_legs }}
+      server_tag: ${{ steps.tuple.outputs.server_tag }}
+      server_commit: ${{ steps.tuple.outputs.server_commit }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,8 +49,13 @@ jobs:
           FLAG: ${{ inputs.flag }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          legs=$(node lib/tuple.mjs tuple)
-          echo "legs=$legs" >> "$GITHUB_OUTPUT"
+          all=$(node lib/tuple.mjs tuple)
+          pick() { node -e 'const [l, mac] = [JSON.parse(process.argv[1]), process.argv[2] === "mac"];
+            process.stdout.write(JSON.stringify(l.filter(x => x.runs_on.startsWith("xcode") === mac)))' "$all" "$1"; }
+          echo "legs=$(pick linux)" >> "$GITHUB_OUTPUT"
+          echo "mac_legs=$(pick mac)" >> "$GITHUB_OUTPUT"
+          echo "server_tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')" >> "$GITHUB_OUTPUT"
+          echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           cat tuple/tuple.json
       - uses: actions/upload-artifact@v4
         with:
@@ -56,6 +64,7 @@ jobs:
 
   leg:
     needs: resolve
+    if: needs.resolve.outputs.legs != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -91,8 +100,101 @@ jobs:
           name: leg-${{ matrix.leg }}
           path: legs/${{ matrix.leg }}
 
+  # The Mac legs need a Server built on a Mac from the commit under test (release packages are Linux builds).
+  # Built once per commit, cached, and handed to every Mac leg.
+  mac-server:
+    needs: resolve
+    if: needs.resolve.outputs.mac_legs != '[]'
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ needs.resolve.outputs.server_commit }}
+          path: server-src
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: server-package
+          key: e2e-server-macos-arm64-${{ needs.resolve.outputs.server_commit }}
+      - id: toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          ci=server-src/.github/workflows/server-ci.yml
+          echo "otp=$(sed -nE "s/^[[:space:]]+otp-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+          echo "elixir=$(sed -nE "s/^[[:space:]]+elixir-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: erlef/setup-beam@v1
+        # setup-beam's image table predates this macOS image; its Darwin downloads go by CPU architecture.
+        env:
+          ImageOS: macos26
+        with:
+          otp-version: ${{ steps.toolchain.outputs.otp }}
+          elixir-version: ${{ steps.toolchain.outputs.elixir }}
+          version-type: strict
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: lib/build-server-macos.sh server-src server-package
+      - run: tar -czf mac-server.tar.gz server-package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-server
+          path: mac-server.tar.gz
+
+  mac-leg:
+    needs: [resolve, mac-server]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.mac_legs) }}
+    name: "leg ${{ matrix.leg }}"
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fixture tools
+        run: |
+          brew install coreutils openssl@3 xcodegen
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuple
+          path: tuple
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: mac-server
+          path: .
+      - run: if [ -f mac-server.tar.gz ]; then tar -xzf mac-server.tar.gz; fi
+      - uses: actions/checkout@v4
+        id: suite
+        continue-on-error: true
+        with:
+          repository: clickety-clacks/${{ matrix.repository }}
+          ref: ${{ matrix.suite_ref }}
+          path: suite
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LEG: ${{ matrix.leg }}
+          SUITE_CHECKOUT: ${{ steps.suite.outcome }}
+        run: |
+          mkdir -p suite
+          HARKLIGHT_E2E_SERVER_DIR="$PWD/server-package" lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leg-${{ matrix.leg }}
+          path: legs/${{ matrix.leg }}
+
   report:
-    needs: [resolve, leg]
+    needs: [resolve, leg, mac-leg]
     if: always() && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     steps:
