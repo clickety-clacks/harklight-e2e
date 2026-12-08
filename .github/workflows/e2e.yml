@@ -34,7 +34,6 @@ jobs:
     outputs:
       legs: ${{ steps.tuple.outputs.legs }}
       mac_legs: ${{ steps.tuple.outputs.mac_legs }}
-      server_tag: ${{ steps.tuple.outputs.server_tag }}
       server_commit: ${{ steps.tuple.outputs.server_commit }}
       server_source: ${{ steps.tuple.outputs.server_source }}
     steps:
@@ -55,7 +54,6 @@ jobs:
             process.stdout.write(JSON.stringify(l.filter(x => x.runs_on.startsWith("xcode") === mac)))' "$all" "$1"; }
           echo "legs=$(pick linux)" >> "$GITHUB_OUTPUT"
           echo "mac_legs=$(pick mac)" >> "$GITHUB_OUTPUT"
-          echo "server_tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
           cat tuple/tuple.json
@@ -97,7 +95,7 @@ jobs:
 
   leg:
     needs: [resolve, linux-server]
-    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]'
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -183,7 +181,7 @@ jobs:
 
   mac-leg:
     needs: [resolve, mac-server]
-    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]'
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
