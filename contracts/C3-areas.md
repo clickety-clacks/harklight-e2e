@@ -1,0 +1,51 @@
+# C3: area names
+
+One list of functional areas, shared by every Harklight repository. A change to the Server's
+chat code selects the `chat` tests of every suite, so every suite and every `e2e/areas.toml` uses
+exactly these names. The machine-readable copy is [`areas.json`](areas.json); the two always match.
+
+| Area | What it covers |
+|---|---|
+| `enroll` | Enrolling people, devices and agent senders; owner approval; invitations; sign-in links and codes; revocation |
+| `send` | An agent sending messages: FYI, request, choices, written reply, sender grants |
+| `answer` | A person answering a request: choices, written replies, answer forms; the agent receiving the answer and recording its result |
+| `chat` | Chat on a message, in both directions; the chat window and its closing |
+| `feed` | The change feed and its cursors: catching up, reconnecting, expiry, supersession and closure as clients see them |
+| `files` | Attachments, in both directions |
+| `inbox` | What a person's inbox shows: ordering, Seen, dismiss, item detail |
+| `fyi-progress` | FYI messages and Progress messages, including progress updates on the same item |
+| `focus-priority` | Focus modes and priority levels, and what they change for a person |
+| `push` | Push alerts: what reaches the push service, routing, and the alert text |
+| `shared-groups` | Shared messages and groups |
+| `mcp` | The Agent's MCP tools |
+| `hosted-account` | Hosted accounts: sign-up, sign-in, sessions, account settings |
+| `hosted-billing` | Hosted billing, payment notices and expiry messages |
+| `hosted-onboarding` | Hosted onboarding: welcome, first agent, phone setup, invite requests |
+| `upgrade` | Moving from a previous release to the candidate with data intact: Server store, Agent state, Web bundle, app over the public build |
+| `install` | Installing a part from its published package |
+| `tightbeam` | Tightbeam talking to Harklight through its gateway: the compatibility scenarios |
+
+## Rules
+
+- A selection (`--select`, see [C2](C2-entry-point.md)) is `all` or a comma-separated list of these names.
+- Each test names the areas it covers, in whatever way its framework allows (a Playwright tag, an
+  XCTest plan, a test-name prefix), and reports them in its `result.json` row.
+- Each repository maps its file paths to these names in `e2e/areas.toml`:
+
+  ```toml
+  [areas.chat]
+  paths = ["lib/attention_server/client_api/agent_writes.ex"]
+
+  [areas.upgrade]
+  paths = ["lib/attention_server/store/**"]
+  major = true              # paths behind a "major change" criterion
+
+  [major]
+  paths = ["docs/client-api-v2.md"]
+
+  [ignore]
+  paths = ["**/*.md", "docs/**"]
+  ```
+
+- The list only grows. A name is never renamed or removed; a new area is added by a pull request to
+  this repository that changes this file and `areas.json` together.

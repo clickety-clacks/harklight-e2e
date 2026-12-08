@@ -1,0 +1,98 @@
+# C2: the suite entry point and `result.json`
+
+Every Harklight repository that has end-to-end tests offers one entry point with this contract. The
+runner in this repository calls it once per leg; a person or an agent can call it by hand against a
+stack they started themselves.
+
+```
+e2e/run --stack <stack.json> --select <areas|all> --out <dir>
+```
+
+`e2e/run` is an executable file at that path in the suite's repository (any language; a shell
+script that calls the real test tool is typical).
+
+## Inputs
+
+| Option | Meaning |
+|---|---|
+| `--stack <stack.json>` | The stack to test against, written by the stack fixture (contract C1, `scripts/e2e-stack/README.md` in harklight-server). Every address, port, certificate, identity and credential path comes from this file. A suite never reads a Server's state folder, environment file or ports any other way |
+| `--select <areas\|all>` | `all`, or a comma-separated list of area names from [C3](C3-areas.md). The suite runs the tests that name at least one selected area. A selected area with no tests in this suite runs nothing |
+| `--out <dir>` | Where the suite writes `result.json` and its evidence. Created if missing |
+
+A suite runs with only these three options. It may take more, documented in its own README, but the
+runner passes anything else as environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `HARKLIGHT_E2E_STACK_TOOL` | Path to the stack fixture's `stack` script, for the verbs a suite calls (`enroll`, `owner`, `person`, `seed`, `stop`, `start`, `upgrade`). Always pass `--root` from `stack.json` |
+| `HARKLIGHT_E2E_AGENT` | Path to the `harklight-agent` binary under test, for identities the suite enrols itself. Identities already in `stack.json` carry their own `agent` path |
+| `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
+
+**Who owns the stack.** The runner starts the stack (`up`) before the call and removes it (`down`)
+after. The suite may change it through the fixture's verbs while it runs, but does not call `down`.
+
+## Output: `<out>/result.json`
+
+The shape follows `result.json` from Tightbeam's `compat/harklight` check (`versions`, `operations`,
+`passed`), so both projects' reports read the same. Write it early and rewrite it as tests finish,
+so a suite that crashes part-way still leaves the rows it reached. The JSON Schema is
+[`result.schema.json`](result.schema.json).
+
+```json
+{
+  "schema": 1,
+  "suite": "agent",
+  "suite_commit": "<40-hex commit of the test code that ran>",
+  "select": ["chat", "files"],
+  "versions": { "server": "0.2.46", "agent": "0.2.17" },
+  "servers": {
+    "main": { "version": "0.2.46", "package_sha256": "<sha256 or null>", "source_commit": "<40 hex or null>" }
+  },
+  "started_at": "2026-12-08T18:00:00Z",
+  "finished_at": "2026-12-08T18:09:41Z",
+  "operations": [
+    {
+      "name": "AG-03 chat both ways",
+      "areas": ["chat"],
+      "status": "pass",
+      "detail": "",
+      "duration_ms": 41200,
+      "evidence": "evidence/AG-03/",
+      "stands_in": [],
+      "checks": [ { "pass": true, "detail": "person reply reached the agent" } ]
+    }
+  ],
+  "passed": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `schema` | `1`. Fields are only ever added |
+| `suite` | The suite's name: `agent`, `web`, `ios-iphone`, `ios-ipad`, `app-lib`, `hosted`, `tightbeam`, `upgrade`, `install`, `pack` |
+| `suite_commit` | The commit of the test code that ran (section 3.3 of the design: a driver's tests come from that driver's own version) |
+| `select` | `"all"`, or the list of area names as given |
+| `versions` | Version of every part the suite exercised, keyed by part: `server`, `agent`, `web`, `app`, `hosted`, `tightbeam`, `pack`. Use the commit when a part is not a release |
+| `servers` | For each Server in `stack.json`: its `version`, `package_sha256` and `source_commit`, copied from `stack.json` |
+| `started_at`, `finished_at` | UTC, ISO 8601 |
+| `operations` | One row per test that the selection chose |
+| `operations[].name` | Stable test name, starting with its journey id where it has one (`AG-03`, `IOS-01`) |
+| `operations[].areas` | The C3 areas the test covers |
+| `operations[].status` | `pass`, `fail` or `not_run`. `not_run` is a selected test that could not be attempted; `detail` says why |
+| `operations[].detail` | Empty on pass; the first failure or the reason it did not run |
+| `operations[].duration_ms` | Wall time of the test, or `null` if it did not run |
+| `operations[].evidence` | Path relative to `--out` holding the test's logs, screenshots or traces, or `null` |
+| `operations[].stands_in` | Outside services replaced by a test-mode or capture sink (`apns`, `email`, `stripe`), as in the design's no-fakes rule |
+| `operations[].checks` | Optional. The individual assertions, `{pass, detail}`, as in `compat/harklight` |
+| `passed` | `true` only if every row is `pass`. A `not_run` row counts against the result |
+
+## Exit code
+
+`0` when `passed` is true. `1` when any selected test failed or did not run. `2` when the options
+could not be read. The runner reads `result.json` either way; a leg that leaves no `result.json` is
+reported as a failed leg with the suite's log attached. A failing leg never stops the other legs.
+
+## The merged report
+
+The runner merges every leg's `result.json` into one `e2e-report.json` and a summary page. That file
+is defined with the runner (package E2); it carries each leg's `result.json` unchanged.
