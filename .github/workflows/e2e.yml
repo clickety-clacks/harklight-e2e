@@ -161,7 +161,7 @@ jobs:
           python-version: '3.12'
       - name: Fixture tools
         run: |
-          brew install coreutils openssl@3
+          brew install coreutils openssl@3 xcodegen
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
