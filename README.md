@@ -65,6 +65,18 @@ What a run does:
    [entry point](contracts/C2-entry-point.md), and stops the stack. Each leg's tests come from the
    version of that part under test (for the Web bundled in a Server, the Web commit that Server
    release names), or from `main` while that version has no `e2e/run`.
+   The Linux legs:
+
+   | Leg | Runs | Tests from |
+   |---|---|---|
+   | `agent` | The Agent suite (`e2e/run`) | harklight-agent |
+   | `web` | The Web suite in Chromium (`e2e/run`) | harklight-web |
+   | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
+   | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
+
+   The `upgrade` and `tightbeam` legs run existing checks unchanged through a small adapter in
+   [`suites/`](suites) that writes their results as `result.json`. Those checks start their own
+   Servers, so the runner starts no stack for them.
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
    the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent` and not
    counted. The summary marks each part as tested only when a leg that exercises it

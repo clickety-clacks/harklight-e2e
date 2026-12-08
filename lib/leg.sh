@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run one leg: fetch and checksum the builds in the tuple, start a stack, run the leg's suite, stop the stack.
+# Run one leg: fetch and checksum the builds in the tuple, start a stack (unless the leg brings up its own
+# Servers), run the leg's suite, stop the stack.
 #
 #   lib/leg.sh <tuple.json> <leg name> <suite checkout> <out dir>
 #
@@ -15,6 +16,7 @@ mkdir -p "$out/logs" "$out/result"
 log=$out/logs/leg.log; : >"$log"
 q() { node -e 'const t=JSON.parse(require("fs").readFileSync(process.argv[1]));const f=new Function("t","return ("+process.argv[2]+")");const v=f(t);process.stdout.write(v==null?"":typeof v==="string"?v:JSON.stringify(v))' "$tuple" "$1"; }
 
+L() { q "t.legs.find(l=>l.leg===\"$leg\").$1"; }
 status=error detail="" exit_code=null stage=start
 fail() { status=error; detail="$stage: $1"; echo "LEG ERROR $detail" | tee -a "$log" >&2; }
 finish() {
@@ -51,61 +53,78 @@ agent_tag=$(q 't.parts.agent.tag')
 agent_json=$("$here/fetch.sh" agent "$agent_tag" "$work/agent" 2>>"$log") || { fail "could not fetch Agent $agent_tag"; exit; }
 tar -xzf "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")" -C "$work/agent" \
   || { fail "could not unpack Agent $agent_tag"; exit; }
+agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")
 agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -u+x | head -1)
 [[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent $agent_tag package"; exit; }
 
-# 3. The stack fixture: from the Server release marked latest, or the Server's main until a release carries it.
-stage="fetch fixture"
-current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
-  || { fail "could not resolve the latest Server release"; exit; }
-if [[ $current_tag == "$server_tag" ]]; then current_pkg=$server_pkg; else
-  current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
-    || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
-fi
-mkdir -p "$work/fixture"
-member=$(tar -tzf "$current_pkg" | grep -E '(^|/)fixtures/e2e-stack/stack$' | head -1 || true)
-if [[ -n $member ]]; then
-  tar -xzf "$current_pkg" -C "$work/fixture" "$member" || { fail "could not unpack the fixture from $current_tag"; exit; }
-  fixture=$work/fixture/$member fixture_from="harklight-server $current_tag"
-else
-  fixture=$work/fixture/stack
-  curl -fsSL -o "$fixture" https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack \
-    || { fail "could not fetch the stack fixture"; exit; }
-  fixture_from="harklight-server main ($current_tag does not carry it yet)"
-fi
-chmod +x "$fixture"
+# The Server release the one under test replaces, for suites that install or upgrade from it: the newest
+# published release numbered below the Server under test. Only suites that use it need it, so a failed lookup
+# or fetch leaves it empty (logged) and those suites report not_run.
+stage="fetch previous server"
+previous_pkg=$( ("$here/fetch.sh" server "below:$server_tag" "$work/previous" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)' 2>>"$log") \
+  || { previous_pkg=""; echo "LEG NOTE could not fetch the Server release below $server_tag" >>"$log"; }
 
-# 4. A Web candidate is built from its commit and laid over the Server's bundled Web.
-stage="web"
-web_opt=()
-if [[ $(q 't.parts.web.source') == commit ]]; then
-  web_commit=$(q 't.parts.web.commit')
-  ( git clone -q https://github.com/clickety-clacks/harklight-web "$work/web" && cd "$work/web" && git checkout -q "$web_commit" \
-    && npm ci --no-audit --no-fund && npm run build ) >>"$log" 2>&1 || { fail "could not build Web $web_commit"; exit; }
-  web_opt=(--web "$work/web/dist")
+if [[ $(L stack) == true ]]; then
+  # 3. The stack fixture: from the Server release marked latest, or the Server's main until a release carries it.
+  stage="fetch fixture"
+  current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
+    || { fail "could not resolve the latest Server release"; exit; }
+  if [[ $current_tag == "$server_tag" ]]; then current_pkg=$server_pkg; else
+    current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
+      || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
+  fi
+  mkdir -p "$work/fixture"
+  member=$(tar -tzf "$current_pkg" | grep -E '(^|/)fixtures/e2e-stack/stack$' | head -1 || true)
+  if [[ -n $member ]]; then
+    tar -xzf "$current_pkg" -C "$work/fixture" "$member" || { fail "could not unpack the fixture from $current_tag"; exit; }
+    fixture=$work/fixture/$member fixture_from="harklight-server $current_tag"
+  else
+    fixture=$work/fixture/stack
+    curl -fsSL -o "$fixture" https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack \
+      || { fail "could not fetch the stack fixture"; exit; }
+    fixture_from="harklight-server main ($current_tag does not carry it yet)"
+  fi
+  chmod +x "$fixture"
+
+  # 4. A Web candidate is built from its commit and laid over the Server's bundled Web.
+  stage="web"
+  web_opt=()
+  if [[ $(q 't.parts.web.source') == commit ]]; then
+    web_commit=$(q 't.parts.web.commit')
+    ( git clone -q https://github.com/clickety-clacks/harklight-web "$work/web" && cd "$work/web" && git checkout -q "$web_commit" \
+      && npm ci --no-audit --no-fund && npm run build ) >>"$log" 2>&1 || { fail "could not build Web $web_commit"; exit; }
+    web_opt=(--web "$work/web/dist")
+  fi
+
+  # 5. Start the stack.
+  stage="stack up"
+  python3 "$fixture" up --root "$root" --server-package "$server_pkg" ${web_opt[@]+"${web_opt[@]}"} >>"$log" 2>&1 \
+    || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
+  server_json=$(node -e '
+    const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
+    const f = JSON.parse(process.argv[2]);
+    process.stdout.write(JSON.stringify({ tag: f.tag, version: s.version, package_sha256: s.package_sha256, source_commit: s.source_commit }));' \
+    "$root/stack.json" "$server_json")
+
 fi
 
-# 5. Start the stack.
-stage="stack up"
-python3 "$fixture" up --root "$root" --server-package "$server_pkg" ${web_opt[@]+"${web_opt[@]}"} >>"$log" 2>&1 \
-  || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
-server_json=$(node -e '
-  const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
-  const f = JSON.parse(process.argv[2]);
-  process.stdout.write(JSON.stringify({ tag: f.tag, version: s.version, package_sha256: s.package_sha256, source_commit: s.source_commit }));' \
-  "$root/stack.json" "$server_json")
-
-# 6. Run the suite, if its repository has one yet.
+# 6. Run the suite, if its repository has one yet. An adapter leg runs suites/<adapter>/run from this
+#    repository inside the checked-out repository of the existing check.
 stage="suite"
+entry=$(L entry) adapter=$(L adapter)
+if [[ -n $adapter ]]; then runner=$here/../suites/$adapter/run; else runner=./e2e/run; fi
 if [[ ${SUITE_CHECKOUT:-success} != success ]]; then
-  status=error detail="could not check out $(q 't.legs.find(l=>l.leg==="'"$leg"'").repository')@$(q 't.legs.find(l=>l.leg==="'"$leg"'").suite_ref')"
-elif [[ ! -e $suite/e2e/run ]]; then
-  status=absent detail="$(q 't.legs.find(l=>l.leg==="'"$leg"'").repository')@$([[ -d $suite/.git ]] && git -C "$suite" rev-parse --short HEAD || echo "?") has no e2e/run yet"
-elif [[ ! -x $suite/e2e/run ]]; then
-  status=error detail="e2e/run is not executable"
+  status=error detail="could not check out $(L repository)@$(L suite_ref)"
+elif [[ ! -e $suite/$entry ]]; then
+  status=absent detail="$(L repository)@$([[ -d $suite/.git ]] && git -C "$suite" rev-parse --short HEAD || echo "?") has no $entry yet"
+elif [[ ! -x $suite/$entry && -z $adapter ]]; then
+  status=error detail="$entry is not executable"
 else
-  ( cd "$suite" && HARKLIGHT_E2E_SUITE=$(q 't.legs.find(l=>l.leg==="'"$leg"'").suite') HARKLIGHT_E2E_STACK_TOOL=$fixture \
-      HARKLIGHT_E2E_AGENT=$agent_bin ./e2e/run --stack "$root/stack.json" --select "$(q 't.suite_select')" --out "$out/result" ) \
+  ( cd "$suite" && HARKLIGHT_E2E_SUITE=$(L suite) HARKLIGHT_E2E_STACK_TOOL=${fixture:-} HARKLIGHT_E2E_AGENT=$agent_bin \
+      HARKLIGHT_E2E_SERVER_PACKAGE=$server_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
+      HARKLIGHT_E2E_AGENT_PACKAGE=$agent_pkg HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
+      HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here \
+      "$runner" --stack "$root/stack.json" --select "$(q 't.suite_select')" --out "$out/result" ) \
     >"$out/logs/suite.log" 2>&1
   exit_code=$?
   if [[ ! -f $out/result/result.json ]]; then status=error detail="the suite exited $exit_code without writing result.json"
