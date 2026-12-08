@@ -43,3 +43,32 @@ Runs start only by manual dispatch or on a schedule. Pull requests to this repos
 workflow, and the workflows hold no secrets. This repository's runs use only GitHub's standard hosted runners; Hosted's private leg runs from
 its own repository.
 A failing leg reports its failure and the other legs carry on.
+
+## Starting a run
+
+```
+gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.2.47 -f select=full
+```
+
+| Input | Meaning |
+|---|---|
+| `candidate` | The builds under test, as `part=build` pairs separated by commas. Server, Agent, Tightbeam and pack take a release or pre-release tag (`current` and `previous` also work); Web and the app take a commit or branch. Every part not named is its current release |
+| `select` | `full`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md) |
+| `change`, `flag` | The pull request, commit range or feature flag the run is for; recorded in the report |
+
+What a run does:
+
+1. **resolve** works out the tuple (`tuple.json`) and the legs.
+2. Each **leg** runs on its own runner. It downloads the Server and Agent and checks them against their
+   `SHA256SUMS`, takes the stack fixture from the Server release marked latest (or the Server's `main`
+   until a release carries it), starts a stack, runs the leg's suite through its
+   [entry point](contracts/C2-entry-point.md), and stops the stack. Each leg's tests come from the
+   version of that part under test (for the Web bundled in a Server, the Web commit that Server
+   release names), or from `main` while that version has no `e2e/run`.
+3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
+   the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent` and not
+   counted. The summary marks each part as tested only when a leg that exercises it
+   ran at least one test.
+
+The report job ends red when the run did not pass. Nothing else depends on it: these workflows are not
+required checks anywhere.
