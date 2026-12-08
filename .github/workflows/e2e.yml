@@ -1,0 +1,123 @@
+# Harklight end-to-end run. Started by hand (or by an agent with gh workflow run); never by a pull request.
+#   gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.2.47 -f select=full
+# Each leg runs on its own runner with its own stack. A failing leg reports and the others carry on;
+# the report job merges every leg into e2e-report.json and a summary.
+name: e2e
+run-name: "e2e ${{ inputs.select }} ${{ inputs.candidate }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Builds under test, part=build pairs, comma-separated (server=v0.2.47,agent=v0.2.18,web=<commit>). Empty: everything current"
+        required: false
+        default: ""
+      select:
+        description: "full, all, or comma-separated areas (chat,files)"
+        required: false
+        default: full
+      change:
+        description: "The pull request or commit range this run is for (recorded in the report)"
+        required: false
+        default: ""
+      flag:
+        description: "The feature flag this run is for (recorded in the report)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      legs: ${{ steps.tuple.outputs.legs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: tuple
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          SELECT: ${{ inputs.select }}
+          CHANGE: ${{ inputs.change }}
+          FLAG: ${{ inputs.flag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          legs=$(node lib/tuple.mjs tuple)
+          echo "legs=$legs" >> "$GITHUB_OUTPUT"
+          cat tuple/tuple.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tuple
+          path: tuple/tuple.json
+
+  leg:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.legs) }}
+    name: "leg ${{ matrix.leg }}"
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuple
+          path: tuple
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: clickety-clacks/${{ matrix.repository }}
+          ref: ${{ matrix.suite_ref }}
+          path: suite
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LEG: ${{ matrix.leg }}
+        run: |
+          mkdir -p suite
+          lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leg-${{ matrix.leg }}
+          path: legs/${{ matrix.leg }}
+
+  report:
+    needs: [resolve, leg]
+    if: always() && needs.resolve.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuple
+          path: tuple
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: leg-*
+          path: legs
+      - id: merge
+        run: |
+          set +e
+          node lib/report.mjs tuple/tuple.json legs report > /dev/null
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          cat report/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: report
+      - name: Result
+        env:
+          STATUS: ${{ steps.merge.outputs.status }}
+        run: exit "$STATUS"
