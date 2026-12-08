@@ -107,9 +107,9 @@ if [[ $(L stack) == true ]]; then
     web_opt=(--web "$work/web/dist")
   fi
 
-  # 5. Start the stack.
+  # 5. Start the stack, with the fixture's push capture sink (stack.json servers.main.push_sink).
   stage="stack up"
-  python3 "$fixture" up --root "$root" --server-package "$server_pkg" ${web_opt[@]+"${web_opt[@]}"} >>"$log" 2>&1 \
+  python3 "$fixture" up --root "$root" --server-package "$server_pkg" --push-sink ${web_opt[@]+"${web_opt[@]}"} >>"$log" 2>&1 \
     || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
   server_json=$(node -e '
     const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
