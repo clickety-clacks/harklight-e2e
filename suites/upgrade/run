@@ -29,8 +29,7 @@ evidence = os.path.join(a.out, "evidence")
 UP1 = "UP-01 Server store upgrade 0.1.49 -> 0.2.16 -> candidate keeps the history (inventory)"
 UP2 = "UP-02 Web shows the upgraded history: Inbox, Replied answer and Chat"
 rows = [c2.row(UP1, ["upgrade"]), c2.row(UP2, ["upgrade"])]
-web_commit = json.load(open("priv/harklight-web/manifest.json"))["source_commit"]
-res = c2.Result(a, "upgrade", {"server": server.get("version"), "web": web_commit}, {"main": {"version": server.get("version"),
+res = c2.Result(a, "upgrade", {"server": server.get("version")}, {"main": {"version": server.get("version"),
                 "package_sha256": None, "source_commit": None}}, rows)
 
 
@@ -63,6 +62,11 @@ res.write()
 
 # The Web runner from the commit bundled in this Server (priv/harklight-web/manifest.json), as the
 # history workflow does.
+try:
+    web_commit = json.load(open("priv/harklight-web/manifest.json"))["source_commit"]
+except (OSError, ValueError, KeyError):
+    stop("this Server checkout names no bundled Web commit (priv/harklight-web/manifest.json)")
+res.doc["versions"]["web"] = web_commit
 web = os.path.join(work, "web")
 steps = [["git", "clone", "-q", "https://github.com/clickety-clacks/harklight-web", web],
          ["git", "-C", web, "checkout", "-q", web_commit],

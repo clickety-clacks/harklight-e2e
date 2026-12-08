@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Download one published release file and check it against the release's SHA256SUMS.
 #
-#   lib/fetch.sh <server|agent|tightbeam|pack> <current|previous|TAG> <dir> [linux-x86_64|macos-arm64]
+#   lib/fetch.sh <server|agent|tightbeam|pack> <current|previous|below:TAG|TAG> <dir> [linux-x86_64|macos-arm64]
 #
-# current/previous are resolved by lib/window.mjs (latest release, and the release before it).
+# current/previous are resolved by lib/window.mjs (latest release, and the release before it); below:TAG is the
+# newest published release numbered below TAG.
 # A pre-release tag can be named directly. Prints one JSON line: {part, tag, version, file, sha256}.
 # Exits non-zero if the download fails or the checksum does not match.
 set -euo pipefail
@@ -20,6 +21,7 @@ sha256check() { if command -v sha256sum >/dev/null; then sha256sum -c -; else sh
 
 case $which in
   current|previous) tag=$(node "$here/window.mjs" "$part" "--$which" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') ;;
+  below:*) tag=$(node "$here/window.mjs" "$part" --below "${which#below:}" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') ;;
   *) tag=$which ;;
 esac
 version=${tag#v}; version=${version%%+*}

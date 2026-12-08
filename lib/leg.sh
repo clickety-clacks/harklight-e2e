@@ -57,14 +57,12 @@ agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$a
 agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -u+x | head -1)
 [[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent $agent_tag package"; exit; }
 
-# The Server release the one under test replaces, for suites that install or upgrade from it: the current
-# release when the Server under test is not the current release, otherwise the release before it. Only suites that use it
-# need it, so a failed fetch leaves it empty (logged) and those suites report not_run.
+# The Server release the one under test replaces, for suites that install or upgrade from it: the newest
+# published release numbered below the Server under test. Only suites that use it need it, so a failed lookup
+# or fetch leaves it empty (logged) and those suites report not_run.
 stage="fetch previous server"
-latest_tag=$(node "$here/window.mjs" server --current 2>>"$log" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)' 2>>"$log")
-if [[ -n $latest_tag && $latest_tag != "$server_tag" ]]; then which=current; else which=previous; fi
-previous_pkg=$( ("$here/fetch.sh" server "$which" "$work/previous" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
-  || { previous_pkg=""; echo "LEG NOTE could not fetch the $which Server release" >>"$log"; }
+previous_pkg=$( ("$here/fetch.sh" server "below:$server_tag" "$work/previous" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)' 2>>"$log") \
+  || { previous_pkg=""; echo "LEG NOTE could not fetch the Server release below $server_tag" >>"$log"; }
 
 if [[ $(L stack) == true ]]; then
   # 3. The stack fixture: from the Server release marked latest, or the Server's main until a release carries it.
