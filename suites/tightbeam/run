@@ -7,7 +7,7 @@ under test (cell A), exactly as compat/harklight/action.yml does, and turns each
 result.json into one row. The harness brings up its own Server, so the runner starts no stack for this
 leg. Owned by Tightbeam; this file only calls it.
 """
-import json, os, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import c2
 
@@ -50,8 +50,21 @@ if current_agent and current_agent != parts["agent"].get("tag"):
                                capture_output=True, text=True).stdout.split()
         if found:
             args += ["--person-binary", found[0]]
+# The harness keeps its whole scratch gateway under --out, so run it in a scratch folder and keep only what
+# Tightbeam's own action keeps: result.json and logs/ (file names made safe for an artifact upload).
+scratch = os.path.join(work, "out")
+code = c2.sh(["bash", "compat/harklight/run.sh", *args, "--out", scratch], log)
 out = os.path.join(a.out, "compat")
-code = c2.sh(["bash", "compat/harklight/run.sh", *args, "--out", out], log)
+os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+if os.path.exists(os.path.join(scratch, "result.json")):
+    shutil.copy(os.path.join(scratch, "result.json"), out)
+for base, _, files in os.walk(os.path.join(scratch, "logs")):
+    for name in files:
+        rel = os.path.relpath(os.path.join(base, name), os.path.join(scratch, "logs"))
+        dest = os.path.join(out, "logs", re.sub(r'[":<>|*?\r\n]', "_", rel))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy(os.path.join(base, name), dest)
+shutil.rmtree(work, ignore_errors=True)
 
 try:
     compat = json.load(open(os.path.join(out, "result.json")))
