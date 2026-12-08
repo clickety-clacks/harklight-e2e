@@ -22,7 +22,7 @@ directory.
 | `--out <dir>` | Where the suite writes `result.json` and its evidence. Created if missing |
 
 The runner passes only these three options. Everything else it supplies in the environment. A suite
-must run with the three options alone; for use by hand it may accept more, documented in its own
+must not require other command-line options; for use by hand it may accept more, documented in its own
 README.
 
 | Variable | Meaning |
@@ -75,13 +75,13 @@ cannot read as passed. A selection with no tests in this suite writes an empty `
 }
 ```
 
-| Field | Meaning |
-|---|---|
-| `schema` | `1`. Fields are only ever added |
-
 Required in every report: `schema`, `suite`, `suite_commit`, `select`, `versions`, `servers`,
 `operations`, `passed`, and in each row `name`, `areas` and `status`. The other fields are optional
 but should be written whenever the suite knows them.
+
+| Field | Meaning |
+|---|---|
+| `schema` | `1`. Fields are only ever added |
 | `suite` | The suite's name: `agent`, `web`, `ios-iphone`, `ios-ipad`, `app-lib`, `hosted`, `tightbeam`, `upgrade`, `install`, `pack` |
 | `suite_commit` | The commit of the test code that ran. A driver's tests come from that driver's own version: the released Agent's tests run at the released Agent's tag |
 | `select` | `"all"`, or the list of area names as given |
