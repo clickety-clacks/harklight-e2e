@@ -40,5 +40,6 @@ lib/fetch.sh agent current /tmp/agent # download and checksum the current Agent 
 - Otherwise in the **background**, never blocking merges, commits or test deploys.
 
 Runs start only by manual dispatch or on a schedule. Pull requests to this repository start no e2e
-workflow, and the workflows hold no secrets. All runs use GitHub's standard hosted runners.
+workflow, and the workflows hold no secrets. This repository's runs use only GitHub's standard hosted runners; Hosted's private leg runs from
+its own repository.
 A failing leg reports its failure and the other legs carry on.

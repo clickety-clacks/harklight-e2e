@@ -9,7 +9,9 @@ e2e/run --stack <stack.json> --select <areas|all> --out <dir>
 ```
 
 `e2e/run` is an executable file at that path in the suite's repository (any language; a shell
-script that calls the real test tool is typical).
+script that calls the real test tool is typical). The runner calls it from the root of the suite's
+checkout and passes absolute paths; when called by hand, relative paths are relative to the current
+directory.
 
 ## Inputs
 
@@ -19,11 +21,13 @@ script that calls the real test tool is typical).
 | `--select <areas\|all>` | `all`, or a comma-separated list of area names from [C3](C3-areas.md). The suite runs the tests that name at least one selected area. A selected area with no tests in this suite runs nothing |
 | `--out <dir>` | Where the suite writes `result.json` and its evidence. Created if missing |
 
-A suite runs with only these three options. It may take more, documented in its own README, but the
-runner passes anything else as environment variables:
+The runner passes only these three options. Everything else it supplies in the environment. A suite
+must run with the three options alone; for use by hand it may accept more, documented in its own
+README.
 
 | Variable | Meaning |
 |---|---|
+| `HARKLIGHT_E2E_SUITE` | Which suite to run, by its `suite` name (below). A repository with more than one suite reads it to choose: the app repository runs `ios-iphone`, `ios-ipad` or `app-lib` from one `e2e/run`. A repository with one suite may ignore it |
 | `HARKLIGHT_E2E_STACK_TOOL` | Path to the stack fixture's `stack` script, for the verbs a suite calls (`enroll`, `owner`, `person`, `seed`, `stop`, `start`, `upgrade`). Always pass `--root` from `stack.json` |
 | `HARKLIGHT_E2E_AGENT` | Path to the `harklight-agent` binary under test, for identities the suite enrols itself. Identities already in `stack.json` carry their own `agent` path |
 | `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
@@ -34,9 +38,14 @@ after. The suite may change it through the fixture's verbs while it runs, but do
 ## Output: `<out>/result.json`
 
 The shape follows `result.json` from Tightbeam's `compat/harklight` check (`versions`, `operations`,
-`passed`), so both projects' reports read the same. Write it early and rewrite it as tests finish,
-so a suite that crashes part-way still leaves the rows it reached. The JSON Schema is
+`passed`), so both projects' reports read the same. The JSON Schema is
 [`result.schema.json`](result.schema.json).
+
+**Write it first, then update it.** Before running anything, write `result.json` with every selected
+test as a `not_run` row (`detail`: "not reached") and `passed: false`. Rewrite it as each test
+finishes. A suite that crashes part-way then leaves a report that names what it never reached and
+cannot read as passed. A selection with no tests in this suite writes an empty `operations` list and
+`passed: true`.
 
 ```json
 {
@@ -69,12 +78,16 @@ so a suite that crashes part-way still leaves the rows it reached. The JSON Sche
 | Field | Meaning |
 |---|---|
 | `schema` | `1`. Fields are only ever added |
+
+Required in every report: `schema`, `suite`, `suite_commit`, `select`, `versions`, `servers`,
+`operations`, `passed`, and in each row `name`, `areas` and `status`. The other fields are optional
+but should be written whenever the suite knows them.
 | `suite` | The suite's name: `agent`, `web`, `ios-iphone`, `ios-ipad`, `app-lib`, `hosted`, `tightbeam`, `upgrade`, `install`, `pack` |
-| `suite_commit` | The commit of the test code that ran (section 3.3 of the design: a driver's tests come from that driver's own version) |
+| `suite_commit` | The commit of the test code that ran. A driver's tests come from that driver's own version: the released Agent's tests run at the released Agent's tag |
 | `select` | `"all"`, or the list of area names as given |
 | `versions` | Version of every part the suite exercised, keyed by part: `server`, `agent`, `web`, `app`, `hosted`, `tightbeam`, `pack`. Use the commit when a part is not a release |
 | `servers` | For each Server in `stack.json`: its `version`, `package_sha256` and `source_commit`, copied from `stack.json` |
-| `started_at`, `finished_at` | UTC, ISO 8601 |
+| `started_at`, `finished_at` | UTC, ISO 8601. `finished_at` is `null` until the suite finishes |
 | `operations` | One row per test that the selection chose |
 | `operations[].name` | Stable test name, starting with its journey id where it has one (`AG-03`, `IOS-01`) |
 | `operations[].areas` | The C3 areas the test covers |
@@ -82,7 +95,7 @@ so a suite that crashes part-way still leaves the rows it reached. The JSON Sche
 | `operations[].detail` | Empty on pass; the first failure or the reason it did not run |
 | `operations[].duration_ms` | Wall time of the test, or `null` if it did not run |
 | `operations[].evidence` | Path relative to `--out` holding the test's logs, screenshots or traces, or `null` |
-| `operations[].stands_in` | Outside services replaced by a test-mode or capture sink (`apns`, `email`, `stripe`), as in the design's no-fakes rule |
+| `operations[].stands_in` | Outside services replaced by a test mode or a capture sink (`apns`, `email`, `stripe`). Everything Harklight's own is real |
 | `operations[].checks` | Optional. The individual assertions, `{pass, detail}`, as in `compat/harklight` |
 | `passed` | `true` only if every row is `pass`. A `not_run` row counts against the result |
 

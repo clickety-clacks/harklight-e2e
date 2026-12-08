@@ -15,7 +15,7 @@ case $part in
   pack) repo=harklight-tightbeam-pack ;;
   *) sed -n '2,8p' "$0" >&2; exit 2 ;;
 esac
-# Linux runners have sha256sum; macOS has shasum.
+# Use sha256sum where it exists, shasum otherwise.
 sha256check() { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
 
 case $which in
@@ -38,7 +38,7 @@ case $part:$platform in
   pack:*)                 pattern="harklight-pack-v$version\.tar\.gz" ;;
   *) echo "No $platform build of $part is published." >&2; exit 2 ;;
 esac
-file=$(awk '{ sub(/^\*/, "", $2); print $2 }' "$dir/SHA256SUMS" | grep -E "^$pattern\$" | head -1)
+file=$(awk '{ sub(/^\*/, "", $2); print $2 }' "$dir/SHA256SUMS" | grep -E "^$pattern\$" | head -1 || true)
 [[ -n $file ]] || { echo "SHA256SUMS of $part $tag lists no file matching $pattern." >&2; exit 1; }
 
 curl -fsSL -o "$dir/$file" "$base/$file"

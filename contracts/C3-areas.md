@@ -47,5 +47,8 @@ exactly these names. The machine-readable copy is [`areas.json`](areas.json); th
   paths = ["**/*.md", "docs/**"]
   ```
 
+- `[ignore]` decides selection: an ignored path selects no tests. `[major]` and `major = true` decide
+  only whether a change counts as major. A path can be both: a change to `docs/client-api-v2.md` runs
+  no tests by itself but is still flagged as a major change.
 - The list only grows. A name is never renamed or removed; a new area is added by a pull request to
   this repository that changes this file and `areas.json` together.
