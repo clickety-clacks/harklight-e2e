@@ -63,10 +63,12 @@ What a run does:
    `SHA256SUMS`, takes the stack fixture from the Server release marked latest (or the Server's `main`
    until a release carries it), starts a stack, runs the leg's suite through its
    [entry point](contracts/C2-entry-point.md), and stops the stack. Each leg's tests come from the
-   version of that part under test, or from `main` while that version has no `e2e/run`.
+   version of that part under test (for the Web bundled in a Server, the Web commit that Server
+   release names), or from `main` while that version has no `e2e/run`.
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
    the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent` and not
-   counted.
+   counted. A part no leg exercises yet is marked "no leg yet", so a green run never names a build it
+   did not test.
 
 The report job ends red when the run did not pass. Nothing else depends on it: these workflows are not
 required checks anywhere.

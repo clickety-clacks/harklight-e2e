@@ -66,12 +66,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           name: tuple
           path: tuple
       - uses: actions/checkout@v4
+        id: suite
         continue-on-error: true
         with:
           repository: clickety-clacks/${{ matrix.repository }}
@@ -80,6 +81,7 @@ jobs:
       - env:
           GITHUB_TOKEN: ${{ github.token }}
           LEG: ${{ matrix.leg }}
+          SUITE_CHECKOUT: ${{ steps.suite.outcome }}
         run: |
           mkdir -p suite
           lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
