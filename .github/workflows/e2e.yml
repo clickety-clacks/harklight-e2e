@@ -36,6 +36,7 @@ jobs:
       mac_legs: ${{ steps.tuple.outputs.mac_legs }}
       server_tag: ${{ steps.tuple.outputs.server_tag }}
       server_commit: ${{ steps.tuple.outputs.server_commit }}
+      server_source: ${{ steps.tuple.outputs.server_source }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -56,15 +57,47 @@ jobs:
           echo "mac_legs=$(pick mac)" >> "$GITHUB_OUTPUT"
           echo "server_tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
+          echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
           cat tuple/tuple.json
       - uses: actions/upload-artifact@v4
         with:
           name: tuple
           path: tuple/tuple.json
 
-  leg:
+  # A Server candidate given as a commit is built once with the Server's own scripts/build-package.sh, the way its
+  # history workflow builds a candidate, and handed to the Linux legs.
+  linux-server:
     needs: resolve
-    if: needs.resolve.outputs.legs != '[]'
+    if: needs.resolve.outputs.server_source == 'commit'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ needs.resolve.outputs.server_commit }}
+          path: server-src
+      - id: toolchain
+        run: |
+          ci=server-src/.github/workflows/server-ci.yml
+          echo "otp=$(sed -nE "s/^[[:space:]]+otp-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+          echo "elixir=$(sed -nE "s/^[[:space:]]+elixir-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ steps.toolchain.outputs.otp }}
+          elixir-version: ${{ steps.toolchain.outputs.elixir }}
+          version-type: strict
+      - working-directory: server-src
+        run: |
+          scripts/build-package.sh "$GITHUB_WORKSPACE/linux-server"
+          (cd "$GITHUB_WORKSPACE/linux-server" && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-server
+          path: linux-server/harklight-server-*-linux-x86_64.tar.gz
+
+  leg:
+    needs: [resolve, linux-server]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -80,6 +113,12 @@ jobs:
         with:
           name: tuple
           path: tuple
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.server_source == 'commit'
+        continue-on-error: true
+        with:
+          name: linux-server
+          path: linux-server
       - uses: actions/checkout@v4
         id: suite
         continue-on-error: true
@@ -93,7 +132,8 @@ jobs:
           SUITE_CHECKOUT: ${{ steps.suite.outcome }}
         run: |
           mkdir -p suite
-          lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
+          file=$(ls "$PWD"/linux-server/harklight-server-*-linux-x86_64.tar.gz 2>/dev/null | head -1)
+          HARKLIGHT_E2E_SERVER_FILE=$file lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
