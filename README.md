@@ -74,6 +74,20 @@ What a run does:
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
 
+   The Mac legs, each on its own standard `xcode-27` runner:
+
+   | Leg | Runs | Tests from |
+   |---|---|---|
+   | `app-lib` | The app's networking and data library against a real Server, no simulator | harklight-app |
+   | `ios-iphone` | The app on an iPhone simulator | harklight-app |
+   | `ios-ipad` | The app on an iPad simulator | harklight-app |
+
+   Server release packages are Linux builds, so the Mac legs run a Server built on a Mac from the commit of the
+   Server under test ([`lib/build-server-macos.sh`](lib/build-server-macos.sh)). It is built once per run,
+   cached by commit, and shared by the three Mac legs; `stack.json` records the commit instead of a package
+   sha256. The Agent is its released macOS build. The app suite builds the app for the simulator itself,
+   unsigned. For the app, "current" is the tip of the `public-testflight` branch.
+
    The `upgrade` and `tightbeam` legs run existing checks unchanged through a small adapter in
    [`suites/`](suites) that writes their results as `result.json`. Those checks start their own
    Servers, so the runner starts no stack for them.

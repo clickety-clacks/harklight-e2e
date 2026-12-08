@@ -41,28 +41,39 @@ finish() {
 }
 trap finish EXIT
 
-# 1. The Server under test, checked against its release's SHA256SUMS.
+# 1. The Server under test, checked against its release's SHA256SUMS. On a Mac leg the workflow has already built
+#    the same commit on the runner and passes the folder in HARKLIGHT_E2E_SERVER_DIR.
 stage="fetch server"
 server_tag=$(q 't.parts.server.tag')
-server_json=$("$here/fetch.sh" server "$server_tag" "$work/server" 2>>"$log") || { fail "could not fetch Server $server_tag"; exit; }
-server_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$server_json")
+if [[ -n ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then
+  [[ -f $HARKLIGHT_E2E_SERVER_DIR/BUILD_INFO ]] || { fail "no Server build in $HARKLIGHT_E2E_SERVER_DIR"; exit; }
+  server_pkg=$HARKLIGHT_E2E_SERVER_DIR
+  server_json=$(node -e 'process.stdout.write(JSON.stringify({ part: "server", tag: process.argv[1], built_on_runner: true }))' "$server_tag")
+else
+  server_json=$("$here/fetch.sh" server "$server_tag" "$work/server" 2>>"$log") || { fail "could not fetch Server $server_tag"; exit; }
+  server_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$server_json")
+fi
 
 # 2. The Agent from the tuple: the identities the suite enrols use it.
 stage="fetch agent"
 agent_tag=$(q 't.parts.agent.tag')
-agent_json=$("$here/fetch.sh" agent "$agent_tag" "$work/agent" 2>>"$log") || { fail "could not fetch Agent $agent_tag"; exit; }
+platform=linux-x86_64; [[ $(uname -s) == Darwin ]] && platform=macos-arm64
+agent_json=$("$here/fetch.sh" agent "$agent_tag" "$work/agent" "$platform" 2>>"$log") || { fail "could not fetch Agent $agent_tag"; exit; }
 tar -xzf "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")" -C "$work/agent" \
   || { fail "could not unpack Agent $agent_tag"; exit; }
 agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")
-agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -u+x | head -1)
+agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -100 | head -1)
 [[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent $agent_tag package"; exit; }
 
 # The Server release the one under test replaces, for suites that install or upgrade from it: the newest
 # published release numbered below the Server under test. Only suites that use it need it, so a failed lookup
 # or fetch leaves it empty (logged) and those suites report not_run.
 stage="fetch previous server"
-previous_pkg=$( ("$here/fetch.sh" server "below:$server_tag" "$work/previous" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)' 2>>"$log") \
-  || { previous_pkg=""; echo "LEG NOTE could not fetch the Server release below $server_tag" >>"$log"; }
+previous_pkg=""
+if [[ -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then  # Mac legs run a Server built on the runner; a Linux package is no use there
+  previous_pkg=$( ("$here/fetch.sh" server "below:$server_tag" "$work/previous" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)' 2>>"$log") \
+    || { previous_pkg=""; echo "LEG NOTE could not fetch the Server release below $server_tag" >>"$log"; }
+fi
 
 if [[ $(L stack) == true ]]; then
   # 3. The stack fixture: from the Server release marked latest, or the Server's main until a release carries it.
