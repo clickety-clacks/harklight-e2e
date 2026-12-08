@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""The `upgrade` area: the Server's release history check, run as a leg (contract C2).
+
+Run from a checkout of harklight-server at the Server under test. It calls that checkout's own
+scripts/history-continuity/connected-web.sh unchanged, the way the Server's history workflow does:
+published 0.1.49 is seeded, upgraded through 0.2.16 to the Server under test, its store inventory is
+checked, and the Web bundled in that Server reads the upgraded history in Chromium. The fixture brings
+up its own Server, so the runner starts no stack for this leg. Needs a GitHub Linux runner (sudo,
+systemd-run) and the environment the runner passes (HARKLIGHT_E2E_*).
+"""
+import json, os, shutil, subprocess, sys, tarfile, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+a = c2.options()
+if not c2.selected(a.select, "upgrade"):
+    sys.exit(c2.empty(a, "upgrade"))
+
+t = c2.tuple_doc()
+server = t["parts"]["server"]
+work = os.environ.get("RUNNER_TEMP") or "/tmp"
+work = os.path.join(work, "e2e-upgrade")
+shutil.rmtree(work, ignore_errors=True)
+packages, fixture = os.path.join(work, "packages"), os.path.join(work, "fixture")
+os.makedirs(packages)
+log = os.path.join(a.out, "upgrade.log")
+evidence = os.path.join(a.out, "evidence")
+
+UP1 = "UP-01 Server store upgrade 0.1.49 -> 0.2.16 -> candidate keeps the history (inventory)"
+UP2 = "UP-02 Web shows the upgraded history: Inbox, Replied answer and Chat"
+rows = [c2.row(UP1, ["upgrade"]), c2.row(UP2, ["upgrade"])]
+res = c2.Result(a, "upgrade", {"server": server.get("version")}, {"main": {"version": server.get("version"),
+                "package_sha256": None, "source_commit": c2.head()}}, rows)
+
+
+def stop(detail):
+    for r in rows:
+        if r["status"] == "not_run":
+            r["detail"] = detail
+    res.set_rows(rows)
+    sys.exit(res.finish())
+
+
+# Packages: the two published predecessors (checked against SHA256SUMS) and the Server under test.
+for version in ("0.1.49", "0.2.16"):
+    f = c2.fetch("server", f"v{version}", os.path.join(work, "dl", version), log)
+    if not f:
+        stop(f"could not fetch published Server {version}")
+    dest = os.path.join(packages, version)
+    os.makedirs(dest)
+    if c2.sh(["tar", "-xzf", f, "-C", dest, "--strip-components=1"], log):
+        stop(f"could not unpack Server {version}")
+if c2.sh(["tar", "-xzf", os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], "-C", packages], log):
+    stop("could not unpack the Server under test")
+
+# The Web runner from the commit bundled in this Server (priv/harklight-web/manifest.json), as the
+# history workflow does.
+web_commit = json.load(open("priv/harklight-web/manifest.json"))["source_commit"]
+web = os.path.join(work, "web")
+steps = [["git", "clone", "-q", "https://github.com/clickety-clacks/harklight-web", web],
+         ["git", "-C", web, "checkout", "-q", web_commit],
+         ["npm", "ci", "--no-audit", "--no-fund", "--prefix", web],
+         ["bash", "-c", f"cd {web} && npx playwright install --with-deps chromium"],
+         ["sudo", "apt-get", "install", "-y", "libnss3-tools"]]
+for step in steps:
+    if c2.sh(step, log):
+        stop(f"could not prepare the Web runner at {web_commit[:12]}")
+
+# The check itself, in a private network namespace, exactly as the Server's history workflow runs it.
+workspace = os.getcwd()
+env = ["/usr/bin/env", f"ERL_FLAGS=+S 2:2 +SDcpu 1 +SDio 1", f"HOME={os.environ['HOME']}", f"PATH={os.environ['PATH']}",
+       f"GITHUB_WORKSPACE={workspace}", f"GITHUB_SHA={c2.head()}", "HISTORY_CONNECTED_WEB=1"]
+cmd = ["sudo", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--property=PrivateNetwork=yes",
+       "--property=MemoryMax=4G", "--property=MemorySwapMax=0", f"--uid={os.getuid()}",
+       f"--working-directory={workspace}", *env,
+       f"{workspace}/scripts/history-continuity/connected-web.sh", packages, fixture, web]
+started = time.time()
+code = c2.sh(cmd, log)
+ms = int((time.time() - started) * 1000)
+try:
+    phase = open(os.path.join(packages, "diagnostic.txt")).read().strip()
+except OSError:
+    phase = "initialize"
+
+# Keep only the synthetic results and the proof; never the fixture state, keys, handoff link or browser log.
+os.makedirs(evidence, exist_ok=True)
+for name in ("predecessor.json", "target.json", "manifest.json", "web.json"):
+    src = os.path.join(fixture, "results", name)
+    if os.path.exists(src):
+        shutil.copy(src, evidence)
+if os.path.exists(os.path.join(packages, "history-proof.json")):
+    shutil.copy(os.path.join(packages, "history-proof.json"), evidence)
+subprocess.run(["sudo", "rm", "-rf", work])
+
+# What each phase proves (connected-web.sh writes the phase it is in before each step).
+order = ["initialize", "upgrade", "serve", "browser-handoff", "web", "release-gate", "passed"]
+reached = order.index(phase) if phase in order else 0
+up1_ok = reached >= order.index("serve")
+rows[0].update(status="pass" if up1_ok else "fail", detail="" if up1_ok else f"stopped in phase {phase} (exit {code})",
+               duration_ms=ms, evidence="evidence/")
+if not up1_ok:
+    rows[1]["detail"] = f"not reached: the upgrade stopped in phase {phase}"
+elif phase == "passed" and code == 0:
+    rows[1].update(status="pass", detail="", duration_ms=ms, evidence="evidence/")
+elif reached >= order.index("web"):
+    rows[1].update(status="fail", detail=f"stopped in phase {phase} (exit {code}); browser output is kept private",
+                   duration_ms=ms, evidence="evidence/")
+else:
+    rows[1]["detail"] = f"not reached: stopped in phase {phase} (exit {code})"
+res.set_rows(rows)
+sys.exit(res.finish())

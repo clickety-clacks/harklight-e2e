@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""The `tightbeam` area: Tightbeam's named compatibility scenarios (compat/harklight), run as a leg (C2).
+
+Run from a checkout of the tightbeam repository that carries compat/harklight. It calls that checkout's
+compat/harklight/run.sh unchanged with the current Tightbeam release, the Agent under test and the Server
+under test (cell A), exactly as compat/harklight/action.yml does, and turns each scenario in its
+result.json into one row. The harness brings up its own Server, so the runner starts no stack for this
+leg. Owned by Tightbeam; this file only calls it.
+"""
+import json, os, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+a = c2.options()
+if not c2.selected(a.select, "tightbeam"):
+    sys.exit(c2.empty(a, "tightbeam"))
+
+t = c2.tuple_doc()
+parts = t["parts"]
+work = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "e2e-tightbeam")
+log = os.path.join(a.out, "tightbeam.log")
+versions = {"server": parts["server"].get("version"), "agent": parts["agent"].get("version"),
+            "tightbeam": parts["tightbeam"].get("version")}
+NAME = "TB compatibility harness"
+res = c2.Result(a, "tightbeam", versions, {"main": {"version": parts["server"].get("version"), "package_sha256": None,
+                "source_commit": None}}, [c2.row(NAME, ["tightbeam"])])
+
+
+def stop(detail, status="not_run"):
+    res.set_rows([c2.row(NAME, ["tightbeam"], status=status, detail=detail)])
+    sys.exit(res.finish())
+
+
+package = c2.fetch("tightbeam", parts["tightbeam"]["tag"], os.path.join(work, "tightbeam"), log)
+if not package:
+    stop(f"could not fetch Tightbeam {parts['tightbeam']['tag']}")
+legacy = os.path.join(work, "legacy")
+if c2.sh(["bash", "compat/harklight/fetch.sh", "--legacy", legacy], log):
+    stop("could not fetch the legacy releases compat/harklight uses for pre-0.2 messages")
+args = ["--tightbeam-package", package, "--agent-binary", os.environ["HARKLIGHT_E2E_AGENT"],
+        "--server-tarball", os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], "--legacy-dir", legacy]
+# An Agent older than the current release may lack the person commands; the current Agent plays the person.
+current_agent = json.loads(subprocess.run(["node", f"{os.environ['HARKLIGHT_E2E_LIB']}/window.mjs", "agent", "--current"],
+                                          capture_output=True, text=True).stdout or "[{}]")[0].get("tag")
+if current_agent and current_agent != parts["agent"].get("tag"):
+    person = c2.fetch("agent", current_agent, os.path.join(work, "person"), log)
+    if person:
+        subprocess.run(["tar", "-xzf", person, "-C", os.path.dirname(person)])
+        found = subprocess.run(["find", os.path.dirname(person), "-type", "f", "-name", "harklight-agent"],
+                               capture_output=True, text=True).stdout.split()
+        if found:
+            args += ["--person-binary", found[0]]
+out = os.path.join(a.out, "compat")
+code = c2.sh(["bash", "compat/harklight/run.sh", *args, "--out", out], log)
+
+try:
+    compat = json.load(open(os.path.join(out, "result.json")))
+except (OSError, ValueError):
+    stop(f"the compatibility harness exited {code} without a readable result.json", status="fail")
+res.doc["versions"].update({k: v for k, v in (compat.get("versions") or {}).items() if isinstance(v, str)})
+rows = [c2.row(f"TB {op['name']}", ["tightbeam"], status=op["status"], detail=op.get("detail", ""),
+               evidence="compat/logs/", checks=op.get("checks", [])) for op in compat.get("operations", [])]
+if code != 0 and all(r["status"] == "pass" for r in rows):
+    rows.append(c2.row(NAME, ["tightbeam"], status="fail", detail=f"the harness exited {code} although every scenario passed"))
+res.set_rows(rows or [c2.row(NAME, ["tightbeam"], status="fail", detail="the harness reported no scenarios")])
+sys.exit(res.finish())

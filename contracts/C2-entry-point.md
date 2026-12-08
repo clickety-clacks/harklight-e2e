@@ -30,6 +30,8 @@ README.
 | `HARKLIGHT_E2E_SUITE` | Which suite to run, by its `suite` name (below). A repository with more than one suite reads it to choose: the app repository runs `ios-iphone`, `ios-ipad` or `app-lib` from one `e2e/run`. A repository with one suite may ignore it |
 | `HARKLIGHT_E2E_STACK_TOOL` | Path to the stack fixture's `stack` script, for the verbs a suite calls (`enroll`, `owner`, `person`, `seed`, `stop`, `start`, `upgrade`). Always pass `--root` from `stack.json` |
 | `HARKLIGHT_E2E_AGENT` | Path to the `harklight-agent` binary under test, for identities the suite enrols itself. Identities already in `stack.json` carry their own `agent` path |
+| `HARKLIGHT_E2E_WEB_VERSION` | The Web commit under test: a Web candidate, or the Web bundled in the Server under test. For the report; a suite needs it only if it records `versions.web` |
+| `HARKLIGHT_E2E_SERVER_PACKAGE` | Path to the Server package under test (the checksum-verified `.tar.gz`), for suites that bring up Servers of their own |
 | `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
 
 **Who owns the stack.** The runner starts the stack (`up`) before the call and removes it (`down`)
