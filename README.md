@@ -92,6 +92,7 @@ What a run does:
    | `web` | The Web suite in Chromium (`e2e/run`) | harklight-web |
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
+   | `guidance` | The Server's guidance check: fails when agent-facing Server code changed and its guidance did not ([adapter](suites/guidance/run)) | harklight-server `e2e/guidance-check` |
 
    The Mac legs, one after another in a single job on one standard `xcode-27` runner, so a run takes one
    of the organisation's few concurrent macOS runners (a failing leg reports and the next one runs):
@@ -108,9 +109,9 @@ What a run does:
    sha256. The Agent is its released macOS build. The app suite builds the app for the simulator itself,
    unsigned. For the app, "current" is the tip of the `public-testflight` branch.
 
-   The `upgrade` and `tightbeam` legs run existing checks unchanged through a small adapter in
+   The `upgrade`, `tightbeam` and `guidance` legs run existing checks unchanged through a small adapter in
    [`suites/`](suites) that writes their results as `result.json`. Those checks start their own
-   Servers, so the runner starts no stack for them.
+   Servers (the guidance check needs none), so the runner starts no stack for them.
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
    the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent`, and a leg in
    which no test matches the selection as `not_run`; neither is counted. The summary marks each part as tested only when a leg that exercises it
