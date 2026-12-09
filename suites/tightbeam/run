@@ -35,6 +35,60 @@ def stop(detail, status="not_run"):
 package = c2.fetch("tightbeam", parts["tightbeam"]["tag"], os.path.join(work, "tightbeam"), log)
 if not package:
     stop(f"could not fetch Tightbeam {parts['tightbeam']['tag']}")
+
+
+def hand_bundled_agent_to_shim(package):
+    """A packaged Tightbeam that ships its own Agent (libexec/harklight-agent) runs only that file, never one on
+    PATH. Tightbeam's harness hands that file to its recording shim, which runs --agent-binary, from tightbeam#1354
+    on. A harness from before it would leave the shipped Agent in place: every scenario then runs that Agent
+    instead of the one under test, and the shim records no call. For such a harness, prepare a scratch copy of the
+    package the way #1354 does: the shipped Agent becomes a hand-off to the harklight-agent on PATH (the shim),
+    and the package's build manifest records the new file, as the gateway checks it at start."""
+    import glob, hashlib, tarfile
+    if "libexec/harklight-agent" in open("compat/harklight/harness.py").read():
+        return package
+    dest = os.path.join(work, "tightbeam-handoff")
+    with tarfile.open(package) as t:
+        t.extractall(dest, filter="tar")
+    [top] = os.listdir(dest)
+    root = os.path.join(dest, top)
+    bundled = os.path.join(root, "libexec", "harklight-agent")
+    if not os.path.exists(bundled):
+        shutil.rmtree(dest)
+        return package
+    os.remove(bundled)
+    with open(bundled, "w") as f:
+        f.write("""#!/bin/bash
+self=$(readlink -f "$0")
+IFS=: read -ra dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  f="$d/harklight-agent"
+  if [[ -x "$f" && "$(readlink -f "$f")" != "$self" ]]; then exec "$f" "$@"; fi
+done
+echo "e2e: no harklight-agent on PATH for the shipped Agent to hand to" >&2
+exit 127
+""")
+    os.chmod(bundled, 0o755)
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    for path in glob.glob(f"{root}/release/lib/tightbeam-*/build-manifest.json"):
+        manifest = json.load(open(path))
+        for entry in manifest["files"]:
+            if entry["path"] == "libexec/harklight-agent":
+                entry["sha256"] = sha(open(bundled, "rb").read())
+        encoded = "".join(f"{len(e['path'].encode())}:{e['path']}:{e['sha256']}\n" for e in manifest["files"])
+        manifest["buildIdentity"] = sha(f"{manifest['format']}\n{encoded}".encode())
+        with open(path, "w") as f:
+            json.dump(manifest, f, separators=(",", ":"))
+    out = os.path.join(work, "tightbeam-handoff.tgz")
+    with tarfile.open(out, "w:gz") as t:
+        t.add(root, arcname=top)
+    shutil.rmtree(dest)
+    with open(log, "a") as f:
+        f.write("the shipped Agent in libexec/harklight-agent hands to the Agent under test (harness before tightbeam#1354)\n")
+    return out
+
+
+package = hand_bundled_agent_to_shim(package)
 legacy = os.path.join(work, "legacy")
 if c2.sh(["bash", "compat/harklight/fetch.sh", "--legacy", legacy], log):
     stop("could not fetch the legacy releases compat/harklight uses for pre-0.2 messages")
