@@ -35,9 +35,10 @@ README.
 | `HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE` | Path to the Server release that the Server under test replaces (checksum-verified `.tar.gz`): the newest published release numbered below the Server under test. For install and upgrade journeys. Empty if it could not be fetched, and always empty on Mac legs (a Linux package cannot run there); a journey that needs it then reports `not_run` |
 | `HARKLIGHT_E2E_AGENT_PACKAGE` | Path to the Agent release archive under test (checksum-verified `.tar.gz`; `HARKLIGHT_E2E_AGENT` is the binary inside it) |
 | `HARKLIGHT_E2E_LEG`, `HARKLIGHT_E2E_CELL` | The leg's name, and its version cell (below): `A`, `B` or `C` |
-| `HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE` | Cell C for a Server only. The stack in `stack.json` runs the Server release below the candidate; this is the candidate (same forms as `HARKLIGHT_E2E_SERVER_PACKAGE`). The suite makes its client's state on the old Server, runs `stack upgrade --root R --server-package "$HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE"`, then checks the same messages, answers and chat in its client. Empty in every other leg |
+| `HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE` | Cell C for a Server only. The stack in `stack.json` runs the Server release below the candidate; this is the candidate, the same file as `HARKLIGHT_E2E_SERVER_PACKAGE`. The suite makes its client's state on the old Server, runs `stack upgrade --root R --server-package "$HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE"`, then checks the same messages, answers and chat in its client. When `HARKLIGHT_E2E_WEB_DIST` is set, pass `--web "$HARKLIGHT_E2E_WEB_DIST"` to the upgrade too, so the Web under test stays laid over the new Server. Empty in every other leg |
+| `HARKLIGHT_E2E_WEB_DIST` | The built `dist` folder of a Web candidate, which the runner laid over the Server with `stack up --web`. Empty when the Web is the Server's bundled one |
 | `HARKLIGHT_E2E_UPGRADE_WEB_DIST` | Cell C for the Web only. The stack runs the Server's bundled Web; this is the candidate's built `dist` folder. The suite signs in and leaves drafts in one browser profile, runs `stack upgrade --root R --server-package "$HARKLIGHT_E2E_SERVER_PACKAGE" --web "$HARKLIGHT_E2E_UPGRADE_WEB_DIST"`, then checks, in the same profile, that it is still signed in and the drafts are kept. Empty in every other leg |
-| `HARKLIGHT_E2E_PREVIOUS_APP_COMMIT` | Cell C for the app only. The harklight-app commit on public TestFlight (the tip of `public-testflight`). The suite installs that build on the simulator, makes its state, installs the candidate over it, relaunches and checks the old messages still show (UP-03). Empty in every other leg |
+| `HARKLIGHT_E2E_PREVIOUS_APP_COMMIT` | Cell C for the app only. The harklight-app commit on public TestFlight (the tip of `public-testflight`). The suite builds that commit for the simulator itself, installs it on the simulator, makes its state, installs the candidate over it, relaunches and checks the old messages still show (UP-03). Empty in every other leg |
 | `HARKLIGHT_E2E_BASELINE_AGENT` | Cell C for an Agent only, read by the `tightbeam` adapter: the `harklight-agent` binary of the Agent release below the candidate, passed to the compatibility harness as `--baseline-agent-binary` (its `upgrade.*` checks) |
 | `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
 
@@ -56,7 +57,7 @@ Every cell is an ordinary leg with the same entry point; the runner chooses what
 |---|---|---|
 | A | The tuple: the candidate and everything else current | The run's selection |
 | B | The tuple with one neighbour at its previous release (the release before the one marked latest). Its tests come from that neighbour's own version, falling back to `main` | The run's selection |
-| C | An upgrade from the previous release to the candidate, made by the suite itself with the variables above | `upgrade` |
+| C | An upgrade from the previous release to the candidate, made by the suite itself with the variables above | `upgrade`, except the `tightbeam` cell C for an Agent, which runs the harness with its baseline under the run's selection |
 
 The cells for each part under test:
 

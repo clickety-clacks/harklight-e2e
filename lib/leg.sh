@@ -70,7 +70,7 @@ fi
 
 # Version cell C for a Server: the stack starts on the Server release below the candidate and the suite upgrades
 # it to the candidate (HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE).
-upgrade_server_pkg=""
+under_test_pkg=$server_pkg upgrade_server_pkg=""
 start_tag=$(L 'start_server?.tag')
 if [[ -n $start_tag ]]; then
   stage="fetch start server"
@@ -123,7 +123,7 @@ if [[ $(L stack) == true ]]; then
   stage="fetch fixture"
   current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
     || { fail "could not resolve the latest Server release"; exit; }
-  if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$server_pkg; else
+  if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$under_test_pkg; else
     current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
       || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
   fi
@@ -142,12 +142,12 @@ if [[ $(L stack) == true ]]; then
 
   # 4. A Web candidate is built from its commit and laid over the Server's bundled Web.
   stage="web"
-  web_opt=()
+  web_opt=() web_dist=""
   if [[ $(q 't.parts.web.source') == commit ]]; then
     web_commit=$(q 't.parts.web.commit')
     ( git clone -q https://github.com/clickety-clacks/harklight-web "$work/web" && cd "$work/web" && git checkout -q "$web_commit" \
       && npm ci --no-audit --no-fund && npm run build ) >>"$log" 2>&1 || { fail "could not build Web $web_commit"; exit; }
-    web_opt=(--web "$work/web/dist")
+    web_opt=(--web "$work/web/dist") web_dist=$work/web/dist
   fi
   # Version cell C for the Web: the stack starts on the bundled Web; the suite lays the candidate over it.
   upgrade_web_dist=""
@@ -178,10 +178,10 @@ elif [[ ! -x $suite/$entry && -z $adapter ]]; then
   status=error detail="$entry is not executable"
 else
   ( cd "$suite" && HARKLIGHT_E2E_SUITE=$(L suite) HARKLIGHT_E2E_STACK_TOOL=${fixture:-} HARKLIGHT_E2E_AGENT=$agent_bin \
-      HARKLIGHT_E2E_SERVER_PACKAGE=$server_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
+      HARKLIGHT_E2E_SERVER_PACKAGE=$under_test_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
       HARKLIGHT_E2E_AGENT_PACKAGE=$agent_pkg HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
       HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here HARKLIGHT_E2E_LEG=$leg HARKLIGHT_E2E_CELL=$(L cell) \
-      HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE=$upgrade_server_pkg HARKLIGHT_E2E_UPGRADE_WEB_DIST=${upgrade_web_dist:-} \
+      HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE=$upgrade_server_pkg HARKLIGHT_E2E_UPGRADE_WEB_DIST=${upgrade_web_dist:-} HARKLIGHT_E2E_WEB_DIST=${web_dist:-} \
       HARKLIGHT_E2E_PREVIOUS_APP_COMMIT=$(L 'previous_app?.commit') HARKLIGHT_E2E_BASELINE_AGENT=$baseline_bin \
       "$runner" --stack "$root/stack.json" --select "$(q "t.legs.find(l=>l.leg===\"$leg\").select ?? t.suite_select")" --out "$out/result" ) \
     >"$out/logs/suite.log" 2>&1

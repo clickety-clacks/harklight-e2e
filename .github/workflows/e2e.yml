@@ -166,7 +166,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: server-package
-          key: e2e-server-macos-arm64-${{ matrix.commit }}
+          key: e2e-server-macos-arm64-v2-${{ matrix.commit }}
       - id: toolchain
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

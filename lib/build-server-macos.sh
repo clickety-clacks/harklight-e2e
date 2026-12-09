@@ -30,7 +30,10 @@ if [[ -d scripts/e2e-stack ]]; then
     mkdir -p "$package/fixtures/e2e-stack"
     install -m 755 scripts/e2e-stack/stack "$package/fixtures/e2e-stack/stack"
 fi
-printf 'product=Harklight Server\nversion=%s\nsource_commit=%s\nbuild_system=%s\n' \
-    "$(sed -n 's/^version=//p' scripts/build-package.sh)" "$(git rev-parse HEAD)" "$(uname -srm)" \
-    > "$package/BUILD_INFO"
+# The store format lines (relay_store_format, auth_generation) as this commit's build-package.sh writes them:
+# the fixture's upgrade runs the store converter by them, as it does for a release package.
+printf 'product=Harklight Server\nversion=%s\n%bsource_commit=%s\nbuild_system=%s\n' \
+    "$(sed -n 's/^version=//p' scripts/build-package.sh)" \
+    "$(sed -n "s/^ *printf '\(relay_store_format=[^']*\)'.*/\1/p" scripts/build-package.sh)" \
+    "$(git rev-parse HEAD)" "$(uname -srm)" > "$package/BUILD_INFO"
 printf '%s\n' "$package"
