@@ -225,6 +225,8 @@ else
       process.exit(r.passed === true ? 0 : 1)' "$out/result/result.json"
     case $? in
       0) status=passed
+         # A suite can say why it wrote no rows (result.json `note`); keep it with the leg.
+         leg_note=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1])).note ?? ""))' "$out/result/result.json")
          # No test in the suite matches the selection: the leg ran nothing, so it is not_run, never passed.
          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1]));
            process.exit((r.operations ?? []).some(o => o.status === "pass" || o.status === "fail") ? 0 : 1)' "$out/result/result.json" \

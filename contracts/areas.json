@@ -19,6 +19,7 @@
     "upgrade",
     "install",
     "tightbeam",
-    "guidance"
+    "guidance",
+    "api-version"
   ]
 }

@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Mixed-version journeys (MV): old and new clients on one stack and one account (contract C2).
+
+The runner starts the stack; this suite enrols a person's device and an agent on it and drives the Server's
+`/v2` API directly, declaring an API version per request the way a client build does (`Harklight-Api-Version`,
+or `?api_version=` where a header cannot be set). The versions and the released clients of each are in
+contracts/api-versions.json.
+
+  MV-05  The Server resolves the version a client declares: an unknown later date gets the newest version,
+         an unreadable value or a date before the baseline gets the baseline, and every reply says which
+         version it applied (header, and `api` on /v2/me).
+
+A Server that predates API versioning (no `api` on /v2/me) has nothing to check here: the suite writes no rows
+and says so in result.json's `note`, and the runner lists the leg as not run.
+"""
+import http.client, json, os, socket, ssl, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+HEADER = "Harklight-Api-Version"
+TABLE = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "contracts", "api-versions.json")))
+BASELINE = TABLE["baseline"]
+AREA = "api-version"
+
+MV05 = "MV-05 the Server resolves a declared API version and every reply carries the version applied"
+JOURNEYS = [(MV05, [AREA])]
+
+a = c2.options()
+chosen = [(n, areas) for n, areas in JOURNEYS if any(c2.selected(a.select, x) for x in areas)]
+if not chosen:
+    sys.exit(c2.empty(a, "mixed-version"))
+
+t = c2.tuple_doc()
+stack_file = a.stack
+stack = json.load(open(stack_file))
+srv = stack["servers"]["main"]
+versions = {"server": t["parts"]["server"].get("version"), "agent": t["parts"]["agent"].get("version") or t["parts"]["agent"].get("commit")}
+res = c2.Result(a, "mixed-version", versions, {"main": {"version": srv.get("version"), "package_sha256": srv.get("package_sha256"),
+                "source_commit": srv.get("source_commit")}}, [c2.row(n, areas) for n, areas in chosen])
+log = os.path.join(a.out, "mixed-version.log")
+evidence = os.path.join(a.out, "evidence")
+os.makedirs(evidence, exist_ok=True)
+
+
+def say(text):
+    with open(log, "a") as f:
+        f.write(text + "\n")
+
+
+def stack_tool(*args):
+    return c2.sh(["python3", os.environ["HARKLIGHT_E2E_STACK_TOOL"], *args[:1], "--root", stack["root"], *args[1:]], log)
+
+
+class _Connection(http.client.HTTPSConnection):
+    """Connects to the Server's address and checks its certificate against the name it carries."""
+
+    def __init__(self, host, port, sni, ctx):
+        super().__init__(host, port, context=ctx, timeout=30)
+        self.sni = sni
+
+    def connect(self):
+        self.sock = self._context.wrap_socket(socket.create_connection((self.host, self.port), self.timeout), server_hostname=self.sni)
+
+
+class Client:
+    """One enrolled identity speaking /v2 over its mutual-TLS client certificate."""
+
+    def __init__(self, name):
+        global stack, srv
+        stack = json.load(open(stack_file))
+        srv = stack["servers"]["main"]
+        person = next(iter(srv["people"].values()))
+        ident = person["identities"][name]
+        directory = ident["env"]["HARKLIGHT_IDENTITY_DIR"]
+        self.name = name
+        self.ctx = ssl.create_default_context(cafile=srv["ca_file"])
+        self.ctx.load_cert_chain(os.path.join(directory, "identity.pem"), os.path.join(directory, "identity.key"))
+        self.host, self.port, self.sni = srv["connect"], int(ident["env"]["HARKLIGHT_DEVICE_PORT"]), srv["name"]
+
+    def request(self, method, path, version=None, body=None, accept="application/json"):
+        """Returns (status, applied version header or None, parsed JSON body or None)."""
+        conn = _Connection(self.host, self.port, self.sni, self.ctx)
+        headers = {"Accept": accept}
+        if version is not None:
+            headers[HEADER] = version
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=data, headers=headers)
+        r = conn.getresponse()
+        applied = r.getheader(HEADER)
+        parsed = None
+        if accept == "application/json":
+            raw = r.read()
+            try:
+                parsed = json.loads(raw) if raw else None
+            except ValueError:
+                parsed = None
+        conn.close()
+        say(f"{self.name} {method} {path} declared={version!r} -> {r.status} applied={applied!r}")
+        return r.status, applied, parsed
+
+
+def mv05(row):
+    checks = []
+
+    def check(ok, detail):
+        checks.append({"pass": bool(ok), "detail": detail})
+
+    phone, bot = Client("mv-phone"), Client("mv-bot")
+    status, applied, me = phone.request("GET", "/v2/me")
+    api = (me or {}).get("api")
+    if status != 200 or not isinstance(api, dict):
+        return None, f"GET /v2/me answered {status} with no `api` member: the Server under test predates API versioning"
+    newest, oldest = api.get("newest"), api.get("oldest")
+    table_versions = sorted(v["version"] for v in TABLE["versions"])
+    check(api.get("version") == BASELINE and applied == BASELINE,
+          f"no version declared: /v2/me api.version {api.get('version')!r}, header {applied!r}; want the baseline {BASELINE}")
+    check(oldest == table_versions[0], f"api.oldest {oldest!r}; the oldest supported version in the table is {table_versions[0]}")
+    check(isinstance(newest, str) and newest >= table_versions[-1],
+          f"api.newest {newest!r}; the newest version in the table is {table_versions[-1]}")
+
+    def applied_for(declared, want, path="/v2/me", who=phone):
+        st, h, body = who.request("GET", path, version=declared)
+        got = (body or {}).get("api", {}).get("version") if path == "/v2/me" else h
+        check(h == want and got == want, f"declared {declared!r} on {path}: {st}, header {h!r}, applied {got!r}; want {want}")
+
+    applied_for("9999-12-31", newest)                    # a client newer than the Server
+    applied_for("not-a-date", BASELINE)                  # unreadable
+    applied_for("2000-01-01", BASELINE)                  # before the baseline
+    applied_for("", BASELINE)                            # empty
+    for v in sorted({*table_versions, newest}):
+        applied_for(v, v)                                # each supported version names itself
+
+    # The query parameter, for clients that cannot set a header (a browser EventSource on the person feed).
+    st, h, _ = phone.request("GET", "/v2/changes?after=0&api_version=9999-12-31")
+    check(h == newest, f"?api_version=9999-12-31 with no header on the feed: {st}, header {h!r}; want {newest}")
+    st, h, _ = phone.request("GET", "/v2/changes?after=0&api_version=9999-12-31", version=BASELINE)
+    check(h == BASELINE, f"header {BASELINE} and ?api_version=9999-12-31: {st}, header {h!r}; want the header's {BASELINE}")
+
+    # Every /v2 reply carries the version applied: reads, errors, the feeds and an SSE stream, on both the
+    # person's device and the agent's connection.
+    every = [
+        (phone, "GET", "/v2/me", None), (phone, "GET", "/v2/inbox", None), (phone, "GET", "/v2/settings", None),
+        (phone, "GET", "/v2/changes?after=0", None), (phone, "GET", "/v2/items/mv-no-such-item", None),
+        (phone, "POST", "/v2/items/mv-no-such-item/seen", {}), (bot, "GET", "/v2/agent/messages", None),
+        (bot, "GET", "/v2/agent/changes?after=0", None), (bot, "GET", "/v2/agent/messages/mv-no-such-item", None),
+    ]
+    for who, method, path, body in every:
+        for declared, want in ((None, BASELINE), ("9999-12-31", newest)):
+            st, h, _ = who.request(method, path, version=declared, body=body)
+            check(h == want, f"{who.name} {method} {path} declaring {declared or 'nothing'}: {st}, header {h!r}; want {want}")
+    for declared, want in ((None, BASELINE), ("9999-12-31", newest)):
+        st, h, _ = phone.request("GET", "/v2/changes?after=0", version=declared, accept="text/event-stream")
+        check(h == want, f"person SSE feed declaring {declared or 'nothing'}: {st}, header {h!r}; want {want}")
+        st, h, _ = bot.request("GET", "/v2/agent/changes?after=0", version=declared, accept="text/event-stream")
+        check(h == want, f"agent SSE feed declaring {declared or 'nothing'}: {st}, header {h!r}; want {want}")
+    return checks, None
+
+
+def run_row(row, fn):
+    started = time.time()
+    try:
+        checks, skip = fn(row)
+    except Exception as error:  # a crash fails this journey and the next one still runs
+        checks, skip = [{"pass": False, "detail": f"{type(error).__name__}: {error}"}], None
+    row["duration_ms"] = int((time.time() - started) * 1000)
+    if skip:
+        return skip
+    row["checks"] = checks
+    bad = [c["detail"] for c in checks if not c["pass"]]
+    row["status"] = "fail" if bad else "pass"
+    row["detail"] = bad[0] if bad else ""
+    row["evidence"] = "mixed-version.log"
+    return None
+
+
+# One device and one agent of the stack's first person.
+agent = os.environ["HARKLIGHT_E2E_AGENT"]
+for kind, name in (("device", "mv-phone"), ("agent", "mv-bot")):
+    if stack_tool("enroll", kind, name, "--agent", agent):
+        for r in res.doc["operations"]:
+            r["detail"] = f"could not enrol the {kind} {name} (see mixed-version.log)"
+        sys.exit(res.finish())
+
+FUNCS = {MV05: mv05}
+skipped = []
+for r in res.doc["operations"]:
+    reason = run_row(r, FUNCS[r["name"]])
+    if reason:
+        skipped.append((r["name"], reason))
+    res.write()
+if skipped:
+    # Journeys that do not apply to the Server under test are left out, not failed; the note says why.
+    res.doc["operations"] = [r for r in res.doc["operations"] if r["name"] not in {n for n, _ in skipped}]
+    res.doc["note"] = "; ".join(f"{n.split(' ')[0]} not applicable: {why}" for n, why in skipped)
+sys.exit(res.finish())

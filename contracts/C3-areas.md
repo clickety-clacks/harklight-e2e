@@ -25,6 +25,7 @@ exactly these names. The machine-readable copy is [`areas.json`](areas.json); th
 | `install` | Installing a part from its published package |
 | `tightbeam` | Tightbeam talking to Harklight through its gateway: the compatibility scenarios |
 | `guidance` | Agent-facing code changing together with the guidance agents read about it (skills, the last-updated date) |
+| `api-version` | The API version a client declares and the Server applies: resolving it, the version on every reply, and clients of different versions on one account ([api-versions.md](api-versions.md)) |
 
 ## Rules
 
