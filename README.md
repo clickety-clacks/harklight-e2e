@@ -52,9 +52,16 @@ gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.
 
 | Input | Meaning |
 |---|---|
-| `candidate` | The builds under test, as `part=build` pairs separated by commas. Server, Agent, Tightbeam and pack take a release or pre-release tag (`current` and `previous` also work). The Server also takes a commit or branch: the run builds its package once with the Server's own `scripts/build-package.sh` and every Linux leg uses that file. Web and the app take a commit or branch. Every part not named is its current release |
+| `candidate` | The builds under test, as `part=build` pairs separated by commas. Server, Agent, Tightbeam and pack take a release or pre-release tag (`current` and `previous` also work). The Server and the Agent also take a commit or branch (the run builds the Agent with `cargo build --release` for each platform a leg uses): the run builds its package once with the Server's own `scripts/build-package.sh` and every Linux leg uses that file. Web and the app take a commit or branch. Every part not named is its current release |
 | `select` | `full`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md). `full` also runs the version cells B and C of every part under test ([C2](contracts/C2-entry-point.md#version-cells)); `all` runs every area in cell A only |
 | `change`, `flag` | The pull request, commit range or feature flag the run is for; recorded in the report |
+
+**Background runs.** `watch.yml` runs every hour. For each of the Server, Agent, Web and app whose `main`
+has merges since the last background run, it maps the changed paths to areas with that repository's
+`e2e/areas.toml` ([`lib/areas.mjs`](lib/areas.mjs)) and starts one targeted run of those `main` commits. A path
+no map covers selects every area, and the run's name says which path it was; documentation-only changes start
+nothing. A tick that finds another e2e run queued or in progress starts nothing, and the next tick picks the
+merges up. No other repository's checks wait on it. An Agent given as a commit is built by the run itself.
 
 **A full run with Hosted.** Hosted's leg runs from its private repository, so an agent with its own GitHub
 access starts both runs and merges them; the public workflows hold no token:

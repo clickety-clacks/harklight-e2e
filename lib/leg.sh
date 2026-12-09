@@ -87,14 +87,22 @@ fi
 
 # 2. The Agent from the tuple: the identities the suite enrols use it.
 stage="fetch agent"
-agent_tag=$(q 't.parts.agent.tag')
+agent_tag=$(q 't.parts.agent.tag') agent_commit=""
 platform=linux-x86_64; [[ $(uname -s) == Darwin ]] && platform=macos-arm64
-agent_json=$("$here/fetch.sh" agent "$agent_tag" "$work/agent" "$platform" 2>>"$log") || { fail "could not fetch Agent $agent_tag"; exit; }
-tar -xzf "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")" -C "$work/agent" \
-  || { fail "could not unpack Agent $agent_tag"; exit; }
-agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")
+if [[ $(q 't.parts.agent.source') == commit ]]; then
+  # An Agent candidate given as a commit: the workflow built it for this platform (agent-build).
+  agent_commit=$(q 't.parts.agent.commit')
+  [[ -f ${HARKLIGHT_E2E_AGENT_FILE:-} ]] || { fail "no Agent was built for commit $agent_commit"; exit; }
+  agent_pkg=$HARKLIGHT_E2E_AGENT_FILE
+  mkdir -p "$work/agent"
+  agent_json=$(node -e 'process.stdout.write(JSON.stringify({ part: "agent", tag: null, commit: process.argv[1], file: process.argv[2], built_from_commit: true }))' "$agent_commit" "$agent_pkg")
+else
+  agent_json=$("$here/fetch.sh" agent "$agent_tag" "$work/agent" "$platform" 2>>"$log") || { fail "could not fetch Agent $agent_tag"; exit; }
+  agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")
+fi
+tar -xzf "$agent_pkg" -C "$work/agent" || { fail "could not unpack Agent ${agent_tag:-$agent_commit}"; exit; }
 agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -100 | head -1)
-[[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent $agent_tag package"; exit; }
+[[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent ${agent_tag:-$agent_commit} package"; exit; }
 
 # Version cell C for an Agent: the Agent release below the candidate, as the compatibility harness's baseline.
 baseline_bin=""

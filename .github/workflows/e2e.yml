@@ -3,7 +3,7 @@
 # Each leg runs on its own runner with its own stack. A failing leg reports and the others carry on;
 # the report job merges every leg into e2e-report.json and a summary.
 name: e2e
-run-name: "e2e ${{ inputs.select }} ${{ inputs.candidate }}"
+run-name: "e2e ${{ inputs.select }} ${{ inputs.candidate }} ${{ inputs.change }}"
 
 on:
   workflow_dispatch:
@@ -41,6 +41,8 @@ jobs:
       mac_server_commits: ${{ steps.tuple.outputs.mac_server_commits }}
       server_commit: ${{ steps.tuple.outputs.server_commit }}
       server_source: ${{ steps.tuple.outputs.server_source }}
+      agent_commit: ${{ steps.tuple.outputs.agent_commit }}
+      agent_platforms: ${{ steps.tuple.outputs.agent_platforms }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -66,6 +68,13 @@ jobs:
             process.stdout.write(JSON.stringify([...new Set(c.filter(Boolean))]))')" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
+          # An Agent candidate given as a commit is built for each platform a leg runs it on.
+          echo "agent_commit=$(node -e 'const a = require("./tuple/tuple.json").parts.agent; process.stdout.write(a.source === "commit" ? a.commit : "")')" >> "$GITHUB_OUTPUT"
+          echo "agent_platforms=$(node -e 'const t = require("./tuple/tuple.json");
+            if (t.parts.agent.source !== "commit") { process.stdout.write("[]"); process.exit(0); }
+            const p = [{ platform: "linux-x86_64", runs_on: "ubuntu-24.04" }, { platform: "macos-arm64", runs_on: "xcode-27" }];
+            const uses = runner => t.legs.some(l => l.runs_on.startsWith(runner) && !l.overrides?.agent);
+            process.stdout.write(JSON.stringify(p.filter(x => uses(x.runs_on.startsWith("xcode") ? "xcode" : "ubuntu"))))')" >> "$GITHUB_OUTPUT"
           cat tuple/tuple.json
       - uses: actions/upload-artifact@v4
         with:
@@ -103,8 +112,33 @@ jobs:
           name: linux-server
           path: linux-server/harklight-server-*-linux-x86_64.tar.gz
 
+  # An Agent candidate given as a commit, built once per platform the way its release workflow builds it.
+  agent-build:
+    needs: resolve
+    if: needs.resolve.outputs.agent_platforms != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.agent_platforms) }}
+    name: "agent-build ${{ matrix.platform }}"
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-agent
+          ref: ${{ needs.resolve.outputs.agent_commit }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --locked --release
+          mkdir -p dist/harklight-agent && cp target/release/harklight-agent dist/harklight-agent/
+          tar -C dist -czf "harklight-agent-${{ matrix.platform }}.tar.gz" harklight-agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ matrix.platform }}
+          path: harklight-agent-${{ matrix.platform }}.tar.gz
+
   leg:
-    needs: [resolve, linux-server]
+    needs: [resolve, linux-server, agent-build]
     if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
     strategy:
       fail-fast: false
@@ -127,6 +161,12 @@ jobs:
         with:
           name: linux-server
           path: linux-server
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.agent_commit != ''
+        continue-on-error: true
+        with:
+          name: agent-linux-x86_64
+          path: agent-build
       - uses: actions/checkout@v4
         id: suite
         continue-on-error: true
@@ -140,6 +180,7 @@ jobs:
           SUITE_CHECKOUT: ${{ steps.suite.outcome }}
         run: |
           mkdir -p suite
+          export HARKLIGHT_E2E_AGENT_FILE=$(ls "$PWD"/agent-build/harklight-agent-*.tar.gz 2>/dev/null | head -1)
           file=$(ls "$PWD"/linux-server/harklight-server-*-linux-x86_64.tar.gz 2>/dev/null | head -1)
           HARKLIGHT_E2E_SERVER_FILE=$file lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
       - uses: actions/upload-artifact@v4
@@ -196,7 +237,7 @@ jobs:
           path: mac-server.tar.gz
 
   mac-leg:
-    needs: [resolve, mac-server]
+    needs: [resolve, mac-server, agent-build]
     if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
     strategy:
       fail-fast: false
@@ -226,6 +267,12 @@ jobs:
         with:
           pattern: mac-server-*
           path: mac-servers
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.agent_commit != ''
+        continue-on-error: true
+        with:
+          name: agent-macos-arm64
+          path: agent-build
       - name: Unpack the Mac Servers, one folder per commit
         run: |
           for a in mac-servers/mac-server-*/mac-server.tar.gz; do
@@ -245,6 +292,7 @@ jobs:
           SUITE_CHECKOUT: ${{ steps.suite.outcome }}
         run: |
           mkdir -p suite
+          export HARKLIGHT_E2E_AGENT_FILE=$(ls "$PWD"/agent-build/harklight-agent-*.tar.gz 2>/dev/null | head -1)
           HARKLIGHT_E2E_MAC_SERVERS="$PWD/mac-servers" lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
       - uses: actions/upload-artifact@v4
         if: always()
