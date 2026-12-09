@@ -132,14 +132,15 @@ if [[ $(L stack) == true ]]; then
   stage="fetch fixture"
   mkdir -p "$work/fixture"
   fixture=""
-  if [[ -z $server_tag ]]; then
+  # A candidate given as a tag counts too, unless this leg runs an older Server in its place (cell B).
+  if [[ -z $server_tag || ( $(q 't.parts.server.candidate') == true && -z $(L 'overrides?.server') ) ]]; then
     if [[ -d $under_test_pkg && -f $under_test_pkg/fixtures/e2e-stack/stack ]]; then
       cp "$under_test_pkg/fixtures/e2e-stack/stack" "$work/fixture/stack" && fixture=$work/fixture/stack
     elif [[ -f $under_test_pkg ]]; then
       member=$(tar -tzf "$under_test_pkg" | grep -E '(^|/)fixtures/e2e-stack/stack$' | head -1 || true)
       [[ -n $member ]] && tar -xzf "$under_test_pkg" -C "$work/fixture" "$member" && fixture=$work/fixture/$member
     fi
-    [[ -n $fixture ]] && fixture_from="harklight-server ${server_commit:0:12} (the Server under test)"
+    [[ -n $fixture ]] && fixture_from="harklight-server ${server_tag:-${server_commit:0:12}} (the Server under test)"
   fi
   if [[ -z $fixture ]]; then
     current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
