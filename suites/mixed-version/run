@@ -12,7 +12,7 @@ contracts/api-versions.json.
   MV-06  The agent CLI under test skips a live-update kind it does not know and keeps listening: one line on
          stderr names the kind, the next message still arrives, the stream is not reopened, and after a restart
          on the same state nothing is sent again, the skipped change included (the cursor moved past it). A real
-         Server sends no unknown kind, so a proxy in front of the stack's Server relabels two real changes with one
+         Server sends no unknown kind, so a proxy in front of the stack's Server relabels two real changes as an unknown kind
          (feed_proxy.py).
 
 Whether a journey applies is decided from the builds under test, never from the behaviour it checks: each
