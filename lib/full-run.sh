@@ -72,7 +72,7 @@ start() {
       const server = p.server.tag ?? p.server.commit, web = p.web.source === "bundled" ? "bundled" : p.web.commit;
       // The Web journeys on the Hosted stack come from the same ref as the public run'"'"'s web leg.
       const webSuite = t.legs.find(l => l.leg === "web")?.suite_ref ?? "main";
-      process.stdout.write([`server=${server}`, `agent=${p.agent.tag}`, `web=${web}`, `select=${t.suite_select}`,
+      process.stdout.write([`server=${server}`, `agent=${p.agent.tag ?? p.agent.commit}`, `web=${web}`, `select=${t.suite_select}`,
         `web_suite=${webSuite}`].join("\n"));' "$tuple/tuple.json")
     local args=()
     while IFS= read -r line; do args+=(-f "$line"); done <<<"$inputs"

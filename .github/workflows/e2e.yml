@@ -13,7 +13,7 @@ on:
         required: false
         default: ""
       select:
-        description: "full, all, or comma-separated areas (chat,files)"
+        description: "full, all, or comma-separated areas (chat,files); suite:<name> runs that suite whole (suite:ios-iphone also asks for its simulator journeys)"
         required: false
         default: full
       change:
@@ -128,9 +128,13 @@ jobs:
           repository: clickety-clacks/harklight-agent
           ref: ${{ needs.resolve.outputs.agent_commit }}
       - uses: dtolnay/rust-toolchain@stable
+      # Packaged as the release workflow packages it: the binary with README.md, LICENSE and the notices.
       - run: |
           cargo build --locked --release
+          target=$(rustc -vV | sed -n 's/^host: //p')
           mkdir -p dist/harklight-agent && cp target/release/harklight-agent dist/harklight-agent/
+          python3 scripts/third_party_notices.py "$target" dist/harklight-agent/THIRD_PARTY_NOTICES.txt
+          cp README.md LICENSE dist/harklight-agent/
           tar -C dist -czf "harklight-agent-${{ matrix.platform }}.tar.gz" harklight-agent
       - uses: actions/upload-artifact@v4
         with:
