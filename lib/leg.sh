@@ -199,7 +199,11 @@ else
     node -e 'let r; try { r = JSON.parse(require("fs").readFileSync(process.argv[1])); } catch { process.exit(2); }
       process.exit(r.passed === true ? 0 : 1)' "$out/result/result.json"
     case $? in
-      0) status=passed ;;
+      0) status=passed
+         # No test in the suite matches the selection: the leg ran nothing, so it is not_run, never passed.
+         node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1]));
+           process.exit((r.operations ?? []).some(o => o.status === "pass" || o.status === "fail") ? 0 : 1)' "$out/result/result.json" \
+           || { status=not_run detail="no test in this suite matches the selection"; } ;;
       1) status=failed detail="see result/result.json" ;;
       *) status=error detail="the suite exited $exit_code and its result.json could not be read" ;;
     esac
