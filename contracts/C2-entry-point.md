@@ -68,7 +68,7 @@ The cells for each part under test:
 | Web | `web` with the Server version on Hosted production, when it differs from the latest release (the run's `hosted_server` input, which `lib/full-run.sh` fills in) | `web` from the bundled Web (`HARKLIGHT_E2E_UPGRADE_WEB_DIST`) |
 | App | `app-lib`, `ios-iphone`, `ios-ipad` with the previous Server | `ios-iphone`, `ios-ipad` from the public TestFlight build (`HARKLIGHT_E2E_PREVIOUS_APP_COMMIT`) |
 
-A suite with no `upgrade` test passes a cell C leg with no rows; the report says no test ran there. On Mac
+A suite with no `upgrade` test leaves a cell C leg with no rows; the report shows that leg as `not_run`. On Mac
 legs every Server, previous ones included, is built on the runner from that release's commit.
 
 ## Output: `<out>/result.json`
@@ -81,7 +81,7 @@ The shape follows `result.json` from Tightbeam's `compat/harklight` check (`vers
 test as a `not_run` row (`detail`: "not reached") and `passed: false`. Rewrite it as each test
 finishes. A suite that crashes part-way then leaves a report that names what it never reached and
 cannot read as passed. A selection with no tests in this suite writes an empty `operations` list and
-`passed: true`.
+`passed: true`; the runner then reports the leg as `not_run`, never as passed, and does not count it.
 
 ```json
 {

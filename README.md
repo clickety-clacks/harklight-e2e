@@ -111,8 +111,8 @@ What a run does:
    [`suites/`](suites) that writes their results as `result.json`. Those checks start their own
    Servers, so the runner starts no stack for them.
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in
-   the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent` and not
-   counted. The summary marks each part as tested only when a leg that exercises it
+   the `e2e-report` artifact. A leg whose repository has no suite yet is listed as `absent`, and a leg in
+   which no test matches the selection as `not_run`; neither is counted. The summary marks each part as tested only when a leg that exercises it
    ran at least one test.
 
 The report job ends red when the run did not pass. Nothing else depends on it: these workflows are not
