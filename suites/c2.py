@@ -65,7 +65,11 @@ def row(name, areas, status="not_run", detail="not reached", **extra):
 
 
 def tuple_doc():
-    return json.load(open(os.environ["HARKLIGHT_E2E_TUPLE"]))
+    """The run's tuple, with this leg's part overrides (version cell B) applied to its parts."""
+    t = json.load(open(os.environ["HARKLIGHT_E2E_TUPLE"]))
+    leg = next((l for l in t["legs"] if l["leg"] == os.environ.get("HARKLIGHT_E2E_LEG")), {})
+    t["parts"] = {**t["parts"], **leg.get("overrides", {})}
+    return t
 
 
 def sh(cmd, log, **kw):

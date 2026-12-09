@@ -53,7 +53,7 @@ gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.
 | Input | Meaning |
 |---|---|
 | `candidate` | The builds under test, as `part=build` pairs separated by commas. Server, Agent, Tightbeam and pack take a release or pre-release tag (`current` and `previous` also work). The Server also takes a commit or branch: the run builds its package once with the Server's own `scripts/build-package.sh` and every Linux leg uses that file. Web and the app take a commit or branch. Every part not named is its current release |
-| `select` | `full`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md) |
+| `select` | `full`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md). `full` also runs the version cells B and C of every part under test ([C2](contracts/C2-entry-point.md#version-cells)); `all` runs every area in cell A only |
 | `change`, `flag` | The pull request, commit range or feature flag the run is for; recorded in the report |
 
 What a run does:
