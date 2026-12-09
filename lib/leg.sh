@@ -151,7 +151,7 @@ if [[ $(L stack) == true ]]; then
   fi
   # Version cell C for the Web: the stack starts on the bundled Web; the suite lays the candidate over it.
   upgrade_web_dist=""
-  if [[ $(L upgrade) == web ]]; then upgrade_web_dist=$work/web/dist web_opt=(); fi
+  if [[ $(L upgrade) == web ]]; then upgrade_web_dist=$work/web/dist web_opt=() web_dist=""; fi
 
   # 5. Start the stack, with the fixture's push capture sink (stack.json servers.main.push_sink).
   stage="stack up"
