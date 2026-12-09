@@ -43,6 +43,7 @@ jobs:
       mac_build_commits: ${{ steps.tuple.outputs.mac_build_commits }}
       mac_commit_1: ${{ steps.tuple.outputs.mac_commit_1 }}
       mac_commit_2: ${{ steps.tuple.outputs.mac_commit_2 }}
+      mac_commit_3: ${{ steps.tuple.outputs.mac_commit_3 }}
       server_commit: ${{ steps.tuple.outputs.server_commit }}
       server_source: ${{ steps.tuple.outputs.server_source }}
       agent_commit: ${{ steps.tuple.outputs.agent_commit }}
@@ -82,6 +83,7 @@ jobs:
           echo "mac_build_commits=$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' ${missing[@]+"${missing[@]}"})" >> "$GITHUB_OUTPUT"
           echo "mac_commit_1=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[0] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
           echo "mac_commit_2=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[1] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
+          echo "mac_commit_3=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[2] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
           # An Agent candidate given as a commit is built for each platform a leg runs it on.
@@ -281,8 +283,8 @@ jobs:
         with:
           name: agent-macos-arm64
           path: agent-build
-      # The Mac Server builds, from the cache, one folder per commit (at most two: the Server under test and the
-      # release a version cell starts on).
+      # The Mac Server builds, from the cache, one folder per commit. At most three: the Server under test, the
+      # release below it (a Server's cell C starts there) and the previous release (an app's cell B runs against it).
       - uses: actions/cache/restore@v4
         with:
           path: server-package
@@ -299,6 +301,15 @@ jobs:
         run: if [ -d server-package ]; then mkdir -p "mac-servers/$C" && mv server-package "mac-servers/$C/"; fi
         env:
           C: ${{ needs.resolve.outputs.mac_commit_2 }}
+      - if: needs.resolve.outputs.mac_commit_3 != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: server-package
+          key: e2e-server-macos-arm64-v2-${{ needs.resolve.outputs.mac_commit_3 }}
+      - if: needs.resolve.outputs.mac_commit_3 != ''
+        run: if [ -d server-package ]; then mkdir -p "mac-servers/$C" && mv server-package "mac-servers/$C/"; fi
+        env:
+          C: ${{ needs.resolve.outputs.mac_commit_3 }}
       - name: Run each Mac leg
         env:
           GITHUB_TOKEN: ${{ github.token }}
