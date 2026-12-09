@@ -94,6 +94,7 @@ merge() {
   local work; work=$(mktemp -d)
   gh run download "$public_run" -R "$E2E" -n tuple -D "$work/tuple"
   gh run download "$public_run" -R "$E2E" -p 'leg-*' -D "$work/legs" || true
+  gh run download "$public_run" -R "$E2E" -n mac-legs -D "$work/legs" 2>/dev/null || true
   local hosted_status=skipped
   if [[ $hosted_run != - ]]; then
     hosted_status=$(gh run view "$hosted_run" -R "$HOSTED" --json conclusion --jq .conclusion)

@@ -31,6 +31,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # to see which Mac Server builds are already cached
 
 jobs:
   resolve:
@@ -39,6 +40,9 @@ jobs:
       legs: ${{ steps.tuple.outputs.legs }}
       mac_legs: ${{ steps.tuple.outputs.mac_legs }}
       mac_server_commits: ${{ steps.tuple.outputs.mac_server_commits }}
+      mac_build_commits: ${{ steps.tuple.outputs.mac_build_commits }}
+      mac_commit_1: ${{ steps.tuple.outputs.mac_commit_1 }}
+      mac_commit_2: ${{ steps.tuple.outputs.mac_commit_2 }}
       server_commit: ${{ steps.tuple.outputs.server_commit }}
       server_source: ${{ steps.tuple.outputs.server_source }}
       agent_commit: ${{ steps.tuple.outputs.agent_commit }}
@@ -66,6 +70,18 @@ jobs:
           echo "mac_server_commits=$(node -e 'const t = require("./tuple/tuple.json");
             const c = t.legs.filter(l => l.runs_on.startsWith("xcode")).flatMap(l => [(l.overrides?.server ?? t.parts.server).commit, l.start_server?.commit]);
             process.stdout.write(JSON.stringify([...new Set(c.filter(Boolean))]))')" >> "$GITHUB_OUTPUT"
+          commits=$(sed -n 's/^mac_server_commits=//p' "$GITHUB_OUTPUT" | tail -1)
+          # Only the commits with no cached Mac build need a build job; the Mac legs restore the rest from the cache.
+          missing=()
+          for c in $(node -e 'process.stdout.write(JSON.parse(process.argv[1]).join(" "))' "$commits"); do
+            # A cache is restorable here when it was saved on this run's branch or the default branch.
+            hit=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=e2e-server-macos-arm64-v2-$c" \
+              --jq "[.actions_caches[] | select(.key == \"e2e-server-macos-arm64-v2-$c\" and (.ref == \"$GITHUB_REF\" or .ref == \"refs/heads/main\"))] | length" 2>/dev/null || echo 0)
+            [ "$hit" -gt 0 ] || missing+=("$c")
+          done
+          echo "mac_build_commits=$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' ${missing[@]+"${missing[@]}"})" >> "$GITHUB_OUTPUT"
+          echo "mac_commit_1=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[0] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
+          echo "mac_commit_2=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[1] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
           # An Agent candidate given as a commit is built for each platform a leg runs it on.
@@ -198,11 +214,11 @@ jobs:
   # handed to every Mac leg.
   mac-server:
     needs: resolve
-    if: needs.resolve.outputs.mac_server_commits != '[]'
+    if: needs.resolve.outputs.mac_build_commits != '[]'
     strategy:
       fail-fast: false
       matrix:
-        commit: ${{ fromJSON(needs.resolve.outputs.mac_server_commits) }}
+        commit: ${{ fromJSON(needs.resolve.outputs.mac_build_commits) }}
     name: "mac-server ${{ matrix.commit }}"
     runs-on: xcode-27
     steps:
@@ -234,21 +250,14 @@ jobs:
           version-type: strict
       - if: steps.cache.outputs.cache-hit != 'true'
         run: lib/build-server-macos.sh server-src server-package
-      - run: tar -czf mac-server.tar.gz server-package
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mac-server-${{ matrix.commit }}
-          path: mac-server.tar.gz
 
-  mac-leg:
+  # Every Mac leg of the run in one Mac job, one after another, so a run takes one of the organisation's few
+  # concurrent macOS runners instead of one per leg. A failing leg reports and the next one runs.
+  mac:
     needs: [resolve, mac-server, agent-build]
     if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.resolve.outputs.mac_legs) }}
-    name: "leg ${{ matrix.leg }}"
-    runs-on: ${{ matrix.runs_on }}
+    name: "mac legs"
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -267,45 +276,57 @@ jobs:
           name: tuple
           path: tuple
       - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: mac-server-*
-          path: mac-servers
-      - uses: actions/download-artifact@v4
         if: needs.resolve.outputs.agent_commit != ''
         continue-on-error: true
         with:
           name: agent-macos-arm64
           path: agent-build
-      - name: Unpack the Mac Servers, one folder per commit
-        run: |
-          for a in mac-servers/mac-server-*/mac-server.tar.gz; do
-            [ -f "$a" ] || continue
-            d=mac-servers/$(basename "$(dirname "$a")" | sed 's/^mac-server-//'); mkdir -p "$d" && tar -xzf "$a" -C "$d"
-          done
-      - uses: actions/checkout@v4
-        id: suite
-        continue-on-error: true
+      # The Mac Server builds, from the cache, one folder per commit (at most two: the Server under test and the
+      # release a version cell starts on).
+      - uses: actions/cache/restore@v4
         with:
-          repository: clickety-clacks/${{ matrix.repository }}
-          ref: ${{ matrix.suite_ref }}
-          path: suite
-      - env:
+          path: server-package
+          key: e2e-server-macos-arm64-v2-${{ needs.resolve.outputs.mac_commit_1 }}
+      - run: if [ -d server-package ]; then mkdir -p "mac-servers/$C" && mv server-package "mac-servers/$C/"; fi
+        env:
+          C: ${{ needs.resolve.outputs.mac_commit_1 }}
+      - if: needs.resolve.outputs.mac_commit_2 != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: server-package
+          key: e2e-server-macos-arm64-v2-${{ needs.resolve.outputs.mac_commit_2 }}
+      - if: needs.resolve.outputs.mac_commit_2 != ''
+        run: if [ -d server-package ]; then mkdir -p "mac-servers/$C" && mv server-package "mac-servers/$C/"; fi
+        env:
+          C: ${{ needs.resolve.outputs.mac_commit_2 }}
+      - name: Run each Mac leg
+        env:
           GITHUB_TOKEN: ${{ github.token }}
-          LEG: ${{ matrix.leg }}
-          SUITE_CHECKOUT: ${{ steps.suite.outcome }}
+          LEGS: ${{ needs.resolve.outputs.mac_legs }}
         run: |
-          mkdir -p suite
           export HARKLIGHT_E2E_AGENT_FILE=$(ls "$PWD"/agent-build/harklight-agent-*.tar.gz 2>/dev/null | head -1)
-          HARKLIGHT_E2E_MAC_SERVERS="$PWD/mac-servers" lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
+          export HARKLIGHT_E2E_MAC_SERVERS="$PWD/mac-servers"
+          node -e 'for (const l of JSON.parse(process.env.LEGS)) console.log([l.leg, l.repository, l.suite_ref].join(" "))' |
+          while read -r leg repository ref; do
+            echo "::group::leg $leg"
+            started=$(date +%s)
+            rm -rf "suite-$leg"
+            SUITE_CHECKOUT=success
+            git clone -q "https://github.com/clickety-clacks/$repository" "suite-$leg" && git -C "suite-$leg" checkout -q "$ref" \
+              || SUITE_CHECKOUT=failure
+            mkdir -p "suite-$leg"
+            SUITE_CHECKOUT=$SUITE_CHECKOUT lib/leg.sh tuple/tuple.json "$leg" "suite-$leg" "legs/$leg" < /dev/null
+            echo "leg $leg took $(( $(date +%s) - started ))s"
+            echo "::endgroup::"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: leg-${{ matrix.leg }}
-          path: legs/${{ matrix.leg }}
+          name: mac-legs
+          path: legs
 
   report:
-    needs: [resolve, leg, mac-leg]
+    needs: [resolve, leg, mac]
     if: always() && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     steps:
@@ -320,6 +341,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: leg-*
+          path: legs
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: mac-legs
           path: legs
       - id: merge
         run: |
