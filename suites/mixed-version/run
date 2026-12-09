@@ -62,7 +62,7 @@ FEATURES = {
                             "path": "lib/attention_server/api_versions.ex"},
     "server-seen-acknowledged": {"part": "server", "repository": "harklight-server", "first_release": None,
                                  "path": "lib/attention_server/api_versions/seen_acknowledged_split.ex"},
-    "agent-declares-version": {"part": "agent", "repository": "harklight-agent", "first_release": None,
+    "agent-declares-version": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
                                "path": "src/v2.rs", "contains": "HARKLIGHT_API_VERSION"},
     "agent-skips-unknown-kinds": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
                                   "path": "src/v2/feed.rs", "contains": "skipped unknown live-update kind"},
