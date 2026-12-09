@@ -33,7 +33,9 @@ Server 0.2.48, the app on public TestFlight and Tightbeam 0.1.17+7393. None of t
 - **Old-client cells.** A Server release run (`select=full` with a Server candidate) adds, for every
   version in the table, a cell B leg per client: that version's client against the candidate Server,
   running that client's own suite from its own version ([C2](C2-entry-point.md#version-cells)). A cell whose
-  client is already the build cell A runs is not repeated; the run's notes say so. These legs are report
+  client is already the build cell A runs is not repeated; the run's notes say so. A cell whose client has no
+  suite (`e2e/run`) at its own version is listed as not run with that reason: it never tests another build,
+  such as `main`, under the old client's label. These legs are report
   only: they appear in the report and the summary but do not decide whether the run passed. Whether they
   block a Server release is the release owner's call; making them count is removing `report_only` from them
   in `lib/tuple.mjs`.

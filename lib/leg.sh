@@ -44,6 +44,10 @@ trap finish EXIT
 
 resolve_error=$(L resolve_error)
 [[ -z $resolve_error ]] || { stage=resolve; fail "$resolve_error"; exit; }
+# A cell that cannot test the build it names (an old-client cell whose client has no suite at its own commit)
+# runs nothing and says why.
+not_run=$(L not_run)
+[[ -z $not_run ]] || { status=not_run detail=$not_run; exit; }
 
 # 1. The Server under test. A release is fetched and checked against its SHA256SUMS. A commit was built by the
 #    workflow (linux-server, checked against the build's own SHA256SUMS) and arrives in HARKLIGHT_E2E_SERVER_FILE.
@@ -225,8 +229,6 @@ else
       process.exit(r.passed === true ? 0 : 1)' "$out/result/result.json"
     case $? in
       0) status=passed
-         # A suite can say why it wrote no rows (result.json `note`); keep it with the leg.
-         leg_note=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1])).note ?? ""))' "$out/result/result.json")
          # No test in the suite matches the selection: the leg ran nothing, so it is not_run, never passed.
          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1]));
            process.exit((r.operations ?? []).some(o => o.status === "pass" || o.status === "fail") ? 0 : 1)' "$out/result/result.json" \
@@ -234,6 +236,9 @@ else
       1) status=failed detail="see result/result.json" ;;
       *) status=error detail="the suite exited $exit_code and its result.json could not be read" ;;
     esac
+    # A suite can say why it left selected tests out (result.json `note`); add it to the leg's own note.
+    suite_note=$(node -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1])).note ?? "")); } catch {}' "$out/result/result.json")
+    [[ -n $suite_note ]] && leg_note=${leg_note:+$leg_note; }$suite_note
   fi
 fi
 cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null

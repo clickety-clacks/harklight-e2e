@@ -10,13 +10,16 @@ contracts/api-versions.json.
          an unreadable value or a date before the baseline gets the baseline, and every reply says which
          version it applied (header, and `api` on /v2/me).
   MV-06  The agent CLI under test skips a live-update kind it does not know and keeps listening: one line on
-         stderr names the kind, the next message still arrives, and the stream is not reopened. A real Server
-         sends no unknown kind, so a proxy in front of the stack's Server adds one (feed_proxy.py). Applies to
-         CLIs that declare an API version (`capabilities --local` reports `api_version`).
+         stderr names the kind, the next message still arrives, the stream is not reopened, and after a restart
+         on the same state nothing is sent again, the skipped change included (the cursor moved past it). A real
+         Server sends no unknown kind, so a proxy in front of the stack's Server relabels two real changes with one
+         (feed_proxy.py).
 
-A journey that does not apply to what is under test (MV-05 on a Server that predates API versioning, MV-06 with
-a CLI that predates it) writes no row and says why in result.json's `note`; a leg left with no rows is listed as
-not run.
+Whether a journey applies is decided from the builds under test, never from the behaviour it checks: each
+journey names the features it needs (FEATURES), and a build carries a feature when its version is at or above
+the feature's first release, or its source at that version has the feature's file. A journey whose builds
+carry its features runs and fails if the behaviour is missing. One whose builds predate them writes no row and
+says why in result.json's `note`; a leg left with no rows is listed as not run.
 """
 import http.client, json, os, shutil, socket, ssl, subprocess, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -30,6 +33,17 @@ AREA = "api-version"
 MV05 = "MV-05 the Server resolves a declared API version and every reply carries the version applied"
 MV06 = "MV-06 the agent CLI skips an unknown live-update kind and keeps listening"
 JOURNEYS = [(MV05, [AREA]), (MV06, [AREA, "feed"])]
+
+# What each journey needs from the builds under test. `first_release` is the first published release that
+# carries the feature (set it when that release ships; null until then); `path` (and `contains`) is how its
+# source shows it, for commits and releases alike.
+FEATURES = {
+    "server-api-versions": {"part": "server", "repository": "harklight-server", "first_release": None,
+                            "path": "lib/attention_server/api_versions.ex"},
+    "agent-skips-unknown-kinds": {"part": "agent", "repository": "harklight-agent", "first_release": None,
+                                  "path": "src/v2/feed.rs", "contains": "skipped unknown live-update kind"},
+}
+NEEDS = {MV05: ["server-api-versions"], MV06: ["agent-skips-unknown-kinds"]}
 
 a = c2.options()
 chosen = [(n, areas) for n, areas in JOURNEYS if any(c2.selected(a.select, x) for x in areas)]
@@ -118,7 +132,8 @@ def mv05(row):
     status, applied, me = phone.request("GET", "/v2/me")
     api = (me or {}).get("api")
     if status != 200 or not isinstance(api, dict):
-        return None, f"GET /v2/me answered {status} with no `api` member: the Server under test predates API versioning"
+        check(False, f"GET /v2/me answered {status} with no `api` member, from a Server build that carries API versioning")
+        return checks, None
     newest, oldest = api.get("newest"), api.get("oldest")
     table_versions = sorted(v["version"] for v in TABLE["versions"])
     check(api.get("version") == BASELINE and applied == BASELINE,
@@ -179,14 +194,7 @@ def cli(name, *args, env_extra=None, timeout=60):
 
 
 def mv06(row):
-    import feed_proxy
-    caps = cli("mv-bot", "capabilities", "--local")
-    try:
-        declared = json.loads(caps.stdout).get("api_version")
-    except ValueError:
-        declared = None
-    if not declared:
-        return None, "the agent CLI under test does not report an api_version (it predates API versioning)"
+    import feed_proxy, hashlib
     checks = []
 
     def check(ok, detail):
@@ -203,64 +211,134 @@ def mv06(row):
     os.chmod(ident_dir, 0o700)
     server_json = os.path.join(ident_dir, "server.json")
     saved = json.load(open(server_json))
-    import hashlib
     saved["ca_sha256"] = hashlib.sha256(open(ca, "rb").read()).hexdigest()
     json.dump(saved, open(server_json, "w"))
     upstream_ctx = ssl.create_default_context(cafile=s["ca_file"])
     upstream_ctx.load_cert_chain(os.path.join(bot["env"]["HARKLIGHT_IDENTITY_DIR"], "identity.pem"),
                                  os.path.join(bot["env"]["HARKLIGHT_IDENTITY_DIR"], "identity.key"))
-    stamp = str(int(time.time() * 1000))
-    titles = {k: f"MV-06 {k} {stamp}" for k in ("first", "other", "after")}
+    stamp = str(time.time_ns())
+    t = {k: f"MV-06 {k} {stamp}" for k in ("first", "skipped-1", "after", "skipped-2", "later")}
     kind = "mv_future_kind"
+    # Two real changes (the FYIs "skipped-1" and "skipped-2") reach the CLI as a kind it does not know.
     proxy = feed_proxy.FeedProxy(cert, key, (s["connect"], int(bot["env"]["HARKLIGHT_DEVICE_PORT"])), s["name"],
-                                 upstream_ctx, kind, titles["after"], log)
-    os.makedirs(os.path.join(work, "state"), mode=0o700)
+                                 upstream_ctx, kind, [t["skipped-1"], t["skipped-2"]], log)
+    state = os.path.join(work, "state")
+    os.makedirs(state, mode=0o700)
     env = {**os.environ, **bot["env"], "HARKLIGHT_IDENTITY_DIR": ident_dir, "HARKLIGHT_CA_FILE": ca,
-           "HARKLIGHT_DEVICE_PORT": str(proxy.port), "HARKLIGHT_AGENT_STATE_DIR": os.path.join(work, "state")}
-    proc = subprocess.Popen([bot["agent"], "listen", "--follow", "--all-sessions"], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
-    out, err = [], []
-    for stream, sink in ((proc.stdout, out), (proc.stderr, err)):
-        threading.Thread(target=lambda st=stream, sk=sink: [sk.append(l) for l in st], daemon=True).start()
+           "HARKLIGHT_DEVICE_PORT": str(proxy.port), "HARKLIGHT_AGENT_STATE_DIR": state}
+    env.pop("HARKLIGHT_API_VERSION", None)
 
-    def wait_for(pred, seconds=90):
-        end = time.time() + seconds
-        while time.time() < end:
-            if any(pred(l) for l in list(out)):
-                return True
-            if proc.poll() is not None:
-                return False
-            time.sleep(0.2)
-        return False
+    class Run:
+        def __init__(self, label):
+            self.label = label
+            self.proc = subprocess.Popen([bot["agent"], "listen", "--follow", "--all-sessions"], env=env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.out, self.err = [], []
+            for stream, sink in ((self.proc.stdout, self.out), (self.proc.stderr, self.err)):
+                threading.Thread(target=lambda st=stream, sk=sink: [sk.append(l) for l in st], daemon=True).start()
 
-    def send(name, title):
-        p = cli(name, "send", "--session", "new", "--sender-id", "app:e2e/mixed-version", "--type", "fyi", "--title", title)
-        check(p.returncode == 0, f"{name} sent {title!r}: exit {p.returncode}")
+        def wait(self, pred, lines=None, seconds=90):
+            end = time.time() + seconds
+            while time.time() < end:
+                if any(pred(l) for l in list(self.out if lines is None else lines)):
+                    return True
+                if self.proc.poll() is not None:
+                    return False
+                time.sleep(0.2)
+            return False
 
+        def notices(self):
+            return [l for l in list(self.err) if kind in l]
+
+        def stop(self):
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            say(f"MV-06 {self.label} stdout:\n" + "".join(self.out) + f"MV-06 {self.label} stderr:\n" + "".join(self.err))
+
+    def send(title):
+        p = cli("mv-bot", "send", "--session", "new", "--sender-id", "app:e2e/mixed-version", "--type", "fyi", "--title", title)
+        check(p.returncode == 0, f"sent {title!r}: exit {p.returncode}")
+
+    one = two = None
     try:
-        check(wait_for(lambda l: '"caught_up"' in l), "listen --follow through the proxy reported caught_up")
-        send("mv-bot", titles["first"])
-        check(wait_for(lambda l: titles["first"] in l), "the listening CLI printed the first message")
-        send("mv-bot2", titles["other"])   # another agent's change, so the feed's revisions leave a gap
-        send("mv-bot", titles["after"])
-        check(wait_for(lambda l: titles["after"] in l), "the message after the unknown kind still arrived on stdout")
-        time.sleep(3)
-        check(proxy.injected is not None, f"the proxy added an unknown {kind} event to the live feed: {proxy.injected!r}")
-        check(proc.poll() is None, f"listen is still running (exit {proc.poll()})")
-        notice = [l for l in err if kind in l]
-        check(len(notice) == 1 and "skipped unknown live-update kind" in notice[0],
-              f"one stderr line names the skipped kind: {notice or ''.join(err)[-500:]!r}")
-        check(not any(kind in l for l in out), "nothing about the unknown kind on stdout")
-        check(proxy.feed_opens == 1, f"the live feed was opened once (no reconnect): {proxy.feed_opens}")
+        one = Run("first listen")
+        check(one.wait(lambda l: '"caught_up"' in l), "listen --follow through the proxy reported caught_up")
+        send(t["first"])
+        check(one.wait(lambda l: t["first"] in l), "the CLI printed the first message")
+        send(t["skipped-1"])
+        check(one.wait(lambda l: kind in l, one.err), "the CLI wrote a stderr line for the unknown kind")
+        send(t["after"])
+        check(one.wait(lambda l: t["after"] in l), "the next message still arrived on stdout")
+        n = one.notices()
+        check(len(n) == 1 and "skipped unknown live-update kind" in n[0] and f'"{kind}"' in n[0],
+              f"one stderr line names the skipped kind: {n or ''.join(one.err)[-500:]!r}")
+        check(proxy.feed_opens == 1, f"the live feed was not reopened after the unknown kind: opened {proxy.feed_opens} times")
+        # The cursor moves past a skipped change: skip one as the last thing heard, stop, then start again on the
+        # same state. The Server would send that change again (as the message it really is) if the CLI had not
+        # moved past it.
+        send(t["skipped-2"])
+        check(one.wait(lambda l: l.count(kind) and len(one.notices()) >= 2, one.err), "the second unknown change was skipped")
+        check(one.proc.poll() is None, f"listen was still running before it was stopped (exit {one.proc.poll()})")
+        one.stop()
+        send(t["later"])
+        two = Run("second listen")
+        check(two.wait(lambda l: t["later"] in l), "after a restart on the same state, the later message arrived")
+        time.sleep(2)
+        replayed = [k for k in ("first", "skipped-1", "after", "skipped-2") if any(t[k] in l for l in two.out)]
+        check(not replayed, f"nothing from before the restart was sent again, the skipped change included: {replayed}")
+        check(not two.notices(), f"the skipped change was not delivered again as unknown: {two.notices()}")
+        check(len(proxy.rewritten) == 2 and all(i for _, i in proxy.rewritten),
+              f"the proxy sent two real changes, with their ids, as the unknown kind: {proxy.rewritten}")
+        check(not any(kind in l for l in one.out + two.out), "nothing about the unknown kind on stdout")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        for r in (one, two):
+            if r and r.proc.poll() is None:
+                r.stop()
         proxy.close()
-        say("MV-06 listen stdout:\n" + "".join(out) + "MV-06 listen stderr:\n" + "".join(err))
     return checks, None
+
+
+def _numbers(version):
+    try:
+        return tuple(int(x) for x in str(version).lstrip("v").split("+")[0].split("."))
+    except ValueError:
+        return None
+
+
+def carries(name):
+    """None when the build under test carries the feature, else why not. A failed lookup counts as carrying it, so
+    the journey runs and shows what it finds rather than being left out."""
+    f = FEATURES[name]
+    part = t["parts"][f["part"]]
+    have, first = _numbers(part.get("version")), _numbers(f["first_release"]) if f["first_release"] else None
+    if have and first and have >= first:
+        return None
+    ref = part.get("tag") or part.get("commit")
+    if not ref:
+        return None
+    import base64, urllib.error, urllib.parse, urllib.request
+    url = f"https://api.github.com/repos/clickety-clacks/{f['repository']}/contents/{f['path']}?ref={urllib.parse.quote(ref)}"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "harklight-e2e-mixed-version"}
+    if os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    try:
+        doc = json.load(urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30))
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return f"{f['part']} {ref} predates {name} (no {f['path']})"
+        say(f"could not read {f['path']} at {ref}: {error}; treating {name} as carried")
+        return None
+    except (OSError, ValueError) as error:
+        say(f"could not read {f['path']} at {ref}: {error}; treating {name} as carried")
+        return None
+    if f.get("contains"):
+        text = base64.b64decode(doc.get("content", "")).decode("utf-8", "replace")
+        if f["contains"] not in text:
+            return f"{f['part']} {ref} predates {name} ({f['path']} has no {f['contains']!r})"
+    return None
 
 
 def run_row(row, fn):
@@ -292,12 +370,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 FUNCS = {MV05: mv05, MV06: mv06}
 skipped = []
 for r in res.doc["operations"]:
+    reason = next((why for why in (carries(f) for f in NEEDS.get(r["name"], [])) if why), None)
+    if reason:
+        skipped.append((r["name"], reason))
+        continue
     reason = run_row(r, FUNCS[r["name"]])
     if reason:
         skipped.append((r["name"], reason))
     res.write()
 if skipped:
-    # Journeys that do not apply to the Server under test are left out, not failed; the note says why.
+    # Journeys whose builds predate what they need are left out, not failed; the note says why.
     res.doc["operations"] = [r for r in res.doc["operations"] if r["name"] not in {n for n, _ in skipped}]
     res.doc["note"] = "; ".join(f"{n.split(' ')[0]} not applicable: {why}" for n, why in skipped)
 sys.exit(res.finish())

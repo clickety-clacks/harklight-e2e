@@ -1,11 +1,11 @@
-"""A TLS proxy between an agent CLI and the stack's Server that adds one unknown event to the agent's live feed.
+"""A TLS proxy between an agent CLI and the stack's Server that turns chosen live-feed changes into an unknown kind.
 
 A real Server only sends kinds every client of its version knows, so a feed kind from a newer Server has to be
 made up. The proxy serves the CLI with a certificate from its own authority, forwards every request to the real
 Server over the identity's own client certificate, and passes every reply through unchanged except the agent
-SSE feed (`/v2/agent/changes` as `text/event-stream`): just before the first event whose data contains
-`trigger`, it sends one event of kind `kind`. It gives that event the id one below the trigger's when that id
-is above the last one forwarded (an unknown change the cursor moves past), and no id otherwise.
+SSE feed (`/v2/agent/changes` as `text/event-stream`): the first event whose data contains one of `triggers`
+has its `event:` name replaced by `kind`, keeping its id and data. Each trigger is rewritten once, so if the
+CLI later asks for that change again it arrives as the real change it is.
 
 Every request is sent upstream with `Connection: close`, and the feed is passed back without chunking, ended by
 the connection closing.
@@ -34,13 +34,13 @@ def make_authority(directory, names):
 
 
 class FeedProxy:
-    def __init__(self, cert, key, upstream, sni, upstream_ctx, kind, trigger, log):
+    def __init__(self, cert, key, upstream, sni, upstream_ctx, kind, triggers, log):
         self.listen_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.listen_ctx.load_cert_chain(cert, key)
         self.upstream, self.sni, self.upstream_ctx = upstream, sni, upstream_ctx
-        self.kind, self.trigger, self.log = kind, trigger, log
+        self.kind, self.triggers, self.log = kind, list(triggers), log
         self.feed_opens = 0
-        self.injected = None          # the injected event block, once sent
+        self.rewritten = []           # (trigger, event id) of each change sent as the unknown kind
         self.lock = threading.Lock()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -124,7 +124,7 @@ class FeedProxy:
                 yield ur.read(size)
                 ur.readline()
 
-        buf, last_id = b"", 0
+        buf = b""
         for chunk in body():
             buf += chunk
             while True:
@@ -132,13 +132,11 @@ class FeedProxy:
                 if not m:
                     break
                 block, buf = buf[:m.end()], buf[m.end():]
-                ident = re.search(rb"^id:\s*(\d+)", block, re.M)
-                if self.injected is None and self.trigger.encode() in block and ident:
-                    below = int(ident.group(1)) - 1
-                    extra = (f"id: {below}\n" if below > last_id else "") + f"event: {self.kind}\ndata: {{\"future\":true}}\n\n"
-                    down.sendall(extra.encode())
-                    self.injected = extra
-                    self.say(f"injected before the trigger event: {extra!r}")
-                if ident:
-                    last_id = int(ident.group(1))
+                done = {t for t, _ in self.rewritten}
+                hit = next((t for t in self.triggers if t not in done and t.encode() in block), None)
+                if hit and re.search(rb"^event:", block, re.M):
+                    block = re.sub(rb"^event:[^\r\n]*", f"event: {self.kind}".encode(), block, count=1, flags=re.M)
+                    ident = re.search(rb"^id:\s*(\d+)", block, re.M)
+                    self.rewritten.append((hit, int(ident.group(1)) if ident else None))
+                    self.say(f"sent the change for {hit!r} as {self.kind}: {block!r}")
                 down.sendall(block)
