@@ -119,7 +119,8 @@ merge() {
       let detail = url ? `the Hosted run left no ${l.file} (${e.HOSTED_STATUS})` : "Hosted'"'"'s leg was not started for this run, though its selection includes Hosted";
       // A Web under test with no journeys yet (a bundled Web older than Web'"'"'s e2e/run) gets none on the Hosted stack:
       // Hosted then writes no web/result.json, and the leg is absent, as a public leg with no suite is.
-      if (l.leg === "hosted-web" && url && !fs.existsSync(src) && fs.existsSync(`${work}/hosted/result.json`)) {
+      // Only when the Hosted run succeeded: a Web journeys step that failed before its reporter also leaves none.
+      if (l.leg === "hosted-web" && url && e.HOSTED_STATUS === "success" && !fs.existsSync(src) && fs.existsSync(`${work}/hosted/result.json`)) {
         status = "absent"; detail = "the Hosted run had no Web journeys for the Web under test";
       }
       if (fs.existsSync(src)) {
