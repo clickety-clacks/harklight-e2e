@@ -70,10 +70,9 @@ start() {
     inputs=$(node -e '
       const t = require(process.argv[1]), p = t.parts;
       const server = p.server.tag ?? p.server.commit, web = p.web.source === "bundled" ? "bundled" : p.web.commit;
-      // The Web journeys on the Hosted stack come from the same ref as the public run'"'"'s web leg.
-      const webSuite = t.legs.find(l => l.leg === "web")?.suite_ref ?? "main";
+      // web_suite empty: Hosted runs the Web journeys of the Web under test (the web commit, or the Web the Server bundles).
       process.stdout.write([`server=${server}`, `agent=${p.agent.tag ?? p.agent.commit}`, `web=${web}`, `select=${t.suite_select}`,
-        `web_suite=${webSuite}`].join("\n"));' "$tuple/tuple.json")
+        "web_suite="].join("\n"));' "$tuple/tuple.json")
     local args=()
     while IFS= read -r line; do args+=(-f "$line"); done <<<"$inputs"
     # A Hosted candidate (a branch or tag of harklight-hosted) runs as the workflow's own ref.
@@ -118,6 +117,11 @@ merge() {
       fs.mkdirSync(`${dir}/result`, { recursive: true });
       let status = "error", result = null, suiteCommit = null;
       let detail = url ? `the Hosted run left no ${l.file} (${e.HOSTED_STATUS})` : "Hosted'"'"'s leg was not started for this run, though its selection includes Hosted";
+      // A Web under test with no journeys yet (a bundled Web older than Web'"'"'s e2e/run) gets none on the Hosted stack:
+      // Hosted then writes no web/result.json, and the leg is absent, as a public leg with no suite is.
+      if (l.leg === "hosted-web" && url && !fs.existsSync(src) && fs.existsSync(`${work}/hosted/result.json`)) {
+        status = "absent"; detail = "the Hosted run had no Web journeys for the Web under test";
+      }
       if (fs.existsSync(src)) {
         fs.copyFileSync(src, `${dir}/result/result.json`);
         result = "result/result.json";
