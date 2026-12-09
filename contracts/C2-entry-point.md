@@ -65,7 +65,7 @@ The cells for each part under test:
 |---|---|---|
 | Server | `agent` and `tightbeam` with the previous Agent | `agent`, `web`, `ios-iphone`, `ios-ipad` from the Server release below the candidate (`HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE`) |
 | Agent | `agent` with the previous Server; `tightbeam` with the previous Tightbeam | `tightbeam` with the Agent release below the candidate as the baseline (`HARKLIGHT_E2E_BASELINE_AGENT`) |
-| Web | `web` with the Server version on Hosted production, when it differs from the latest release (not yet run: it needs that version as an input) | `web` from the bundled Web (`HARKLIGHT_E2E_UPGRADE_WEB_DIST`) |
+| Web | `web` with the Server version on Hosted production, when it differs from the latest release (the run's `hosted_server` input, which `lib/full-run.sh` fills in) | `web` from the bundled Web (`HARKLIGHT_E2E_UPGRADE_WEB_DIST`) |
 | App | `app-lib`, `ios-iphone`, `ios-ipad` with the previous Server | `ios-iphone`, `ios-ipad` from the public TestFlight build (`HARKLIGHT_E2E_PREVIOUS_APP_COMMIT`) |
 
 A suite with no `upgrade` test passes a cell C leg with no rows; the report says no test ran there. On Mac

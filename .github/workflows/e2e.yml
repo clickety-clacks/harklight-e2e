@@ -24,6 +24,10 @@ on:
         description: "The feature flag this run is for (recorded in the report)"
         required: false
         default: ""
+      hosted_server:
+        description: "The Server tag Hosted production runs, for the Web's cell B (lib/full-run.sh fills it in)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
           SELECT: ${{ inputs.select }}
           CHANGE: ${{ inputs.change }}
           FLAG: ${{ inputs.flag }}
+          HOSTED_SERVER: ${{ inputs.hosted_server }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           all=$(node lib/tuple.mjs tuple)

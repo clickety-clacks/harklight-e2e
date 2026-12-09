@@ -56,6 +56,18 @@ gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.
 | `select` | `full`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md). `full` also runs the version cells B and C of every part under test ([C2](contracts/C2-entry-point.md#version-cells)); `all` runs every area in cell A only |
 | `change`, `flag` | The pull request, commit range or feature flag the run is for; recorded in the report |
 
+**A full run with Hosted.** Hosted's leg runs from its private repository, so an agent with its own GitHub
+access starts both runs and merges them; the public workflows hold no token:
+
+```
+lib/full-run.sh start --candidate server=v0.2.47 --select full   # prints {"public_run", "hosted_run", "hosted_server"}
+lib/full-run.sh merge <public_run> <hosted_run> report           # once both have finished: report/e2e-report.json
+```
+
+`start` also reads the Server version Hosted production runs and passes it as the `hosted_server` input, for
+the Web's cell B. `merge` adds Hosted's rows as leg `hosted`, and the Web journeys it ran on the Hosted stack as
+leg `hosted-web`.
+
 What a run does:
 
 1. **resolve** works out the tuple (`tuple.json`) and the legs.
