@@ -9,11 +9,16 @@ contracts/api-versions.json.
   MV-05  The Server resolves the version a client declares: an unknown later date gets the newest version,
          an unreadable value or a date before the baseline gets the baseline, and every reply says which
          version it applied (header, and `api` on /v2/me).
+  MV-06  The agent CLI under test skips a live-update kind it does not know and keeps listening: one line on
+         stderr names the kind, the next message still arrives, and the stream is not reopened. A real Server
+         sends no unknown kind, so a proxy in front of the stack's Server adds one (feed_proxy.py). Applies to
+         CLIs that declare an API version (`capabilities --local` reports `api_version`).
 
-A Server that predates API versioning (no `api` on /v2/me) has nothing to check here: the suite writes no rows
-and says so in result.json's `note`, and the runner lists the leg as not run.
+A journey that does not apply to what is under test (MV-05 on a Server that predates API versioning, MV-06 with
+a CLI that predates it) writes no row and says why in result.json's `note`; a leg left with no rows is listed as
+not run.
 """
-import http.client, json, os, socket, ssl, sys, time
+import http.client, json, os, shutil, socket, ssl, subprocess, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import c2
 
@@ -23,7 +28,8 @@ BASELINE = TABLE["baseline"]
 AREA = "api-version"
 
 MV05 = "MV-05 the Server resolves a declared API version and every reply carries the version applied"
-JOURNEYS = [(MV05, [AREA])]
+MV06 = "MV-06 the agent CLI skips an unknown live-update kind and keeps listening"
+JOURNEYS = [(MV05, [AREA]), (MV06, [AREA, "feed"])]
 
 a = c2.options()
 chosen = [(n, areas) for n, areas in JOURNEYS if any(c2.selected(a.select, x) for x in areas)]
@@ -159,6 +165,104 @@ def mv05(row):
     return checks, None
 
 
+def identity(name):
+    person = next(iter(json.load(open(stack_file))["servers"]["main"]["people"].values()))
+    return person["identities"][name]
+
+
+def cli(name, *args, env_extra=None, timeout=60):
+    ident = identity(name)
+    env = {**os.environ, **ident["env"], **(env_extra or {})}
+    p = subprocess.run([ident["agent"], *args], env=env, capture_output=True, text=True, timeout=timeout)
+    say(f"{name} $ harklight-agent {' '.join(args)} -> {p.returncode}\n{p.stdout[-2000:]}{p.stderr[-2000:]}")
+    return p
+
+
+def mv06(row):
+    import feed_proxy
+    caps = cli("mv-bot", "capabilities", "--local")
+    try:
+        declared = json.loads(caps.stdout).get("api_version")
+    except ValueError:
+        declared = None
+    if not declared:
+        return None, "the agent CLI under test does not report an api_version (it predates API versioning)"
+    checks = []
+
+    def check(ok, detail):
+        checks.append({"pass": bool(ok), "detail": detail})
+
+    work = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "mv06")
+    shutil.rmtree(work, ignore_errors=True)
+    bot = identity("mv-bot")
+    s = json.load(open(stack_file))["servers"]["main"]
+    ca, cert, key = feed_proxy.make_authority(os.path.join(work, "ca"), [s["name"], "localhost", "127.0.0.1", s["connect"]])
+    # The listening CLI trusts the proxy: a copy of the identity whose saved authority is the proxy's.
+    ident_dir = os.path.join(work, "identity")
+    shutil.copytree(bot["env"]["HARKLIGHT_IDENTITY_DIR"], ident_dir)
+    os.chmod(ident_dir, 0o700)
+    server_json = os.path.join(ident_dir, "server.json")
+    saved = json.load(open(server_json))
+    import hashlib
+    saved["ca_sha256"] = hashlib.sha256(open(ca, "rb").read()).hexdigest()
+    json.dump(saved, open(server_json, "w"))
+    upstream_ctx = ssl.create_default_context(cafile=s["ca_file"])
+    upstream_ctx.load_cert_chain(os.path.join(bot["env"]["HARKLIGHT_IDENTITY_DIR"], "identity.pem"),
+                                 os.path.join(bot["env"]["HARKLIGHT_IDENTITY_DIR"], "identity.key"))
+    stamp = str(int(time.time() * 1000))
+    titles = {k: f"MV-06 {k} {stamp}" for k in ("first", "other", "after")}
+    kind = "mv_future_kind"
+    proxy = feed_proxy.FeedProxy(cert, key, (s["connect"], int(bot["env"]["HARKLIGHT_DEVICE_PORT"])), s["name"],
+                                 upstream_ctx, kind, titles["after"], log)
+    os.makedirs(os.path.join(work, "state"), mode=0o700)
+    env = {**os.environ, **bot["env"], "HARKLIGHT_IDENTITY_DIR": ident_dir, "HARKLIGHT_CA_FILE": ca,
+           "HARKLIGHT_DEVICE_PORT": str(proxy.port), "HARKLIGHT_AGENT_STATE_DIR": os.path.join(work, "state")}
+    proc = subprocess.Popen([bot["agent"], "listen", "--follow", "--all-sessions"], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    out, err = [], []
+    for stream, sink in ((proc.stdout, out), (proc.stderr, err)):
+        threading.Thread(target=lambda st=stream, sk=sink: [sk.append(l) for l in st], daemon=True).start()
+
+    def wait_for(pred, seconds=90):
+        end = time.time() + seconds
+        while time.time() < end:
+            if any(pred(l) for l in list(out)):
+                return True
+            if proc.poll() is not None:
+                return False
+            time.sleep(0.2)
+        return False
+
+    def send(name, title):
+        p = cli(name, "send", "--session", "new", "--sender-id", "app:e2e/mixed-version", "--type", "fyi", "--title", title)
+        check(p.returncode == 0, f"{name} sent {title!r}: exit {p.returncode}")
+
+    try:
+        check(wait_for(lambda l: '"caught_up"' in l), "listen --follow through the proxy reported caught_up")
+        send("mv-bot", titles["first"])
+        check(wait_for(lambda l: titles["first"] in l), "the listening CLI printed the first message")
+        send("mv-bot2", titles["other"])   # another agent's change, so the feed's revisions leave a gap
+        send("mv-bot", titles["after"])
+        check(wait_for(lambda l: titles["after"] in l), "the message after the unknown kind still arrived on stdout")
+        time.sleep(3)
+        check(proxy.injected is not None, f"the proxy added an unknown {kind} event to the live feed: {proxy.injected!r}")
+        check(proc.poll() is None, f"listen is still running (exit {proc.poll()})")
+        notice = [l for l in err if kind in l]
+        check(len(notice) == 1 and "skipped unknown live-update kind" in notice[0],
+              f"one stderr line names the skipped kind: {notice or ''.join(err)[-500:]!r}")
+        check(not any(kind in l for l in out), "nothing about the unknown kind on stdout")
+        check(proxy.feed_opens == 1, f"the live feed was opened once (no reconnect): {proxy.feed_opens}")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        proxy.close()
+        say("MV-06 listen stdout:\n" + "".join(out) + "MV-06 listen stderr:\n" + "".join(err))
+    return checks, None
+
+
 def run_row(row, fn):
     started = time.time()
     try:
@@ -178,13 +282,14 @@ def run_row(row, fn):
 
 # One device and one agent of the stack's first person.
 agent = os.environ["HARKLIGHT_E2E_AGENT"]
-for kind, name in (("device", "mv-phone"), ("agent", "mv-bot")):
+for kind, name in (("device", "mv-phone"), ("agent", "mv-bot"), ("agent", "mv-bot2")):
     if stack_tool("enroll", kind, name, "--agent", agent):
         for r in res.doc["operations"]:
             r["detail"] = f"could not enrol the {kind} {name} (see mixed-version.log)"
         sys.exit(res.finish())
 
-FUNCS = {MV05: mv05}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+FUNCS = {MV05: mv05, MV06: mv06}
 skipped = []
 for r in res.doc["operations"]:
     reason = run_row(r, FUNCS[r["name"]])
