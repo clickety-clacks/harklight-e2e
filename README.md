@@ -64,7 +64,7 @@ lib/full-run.sh start --candidate server=v0.2.47 --select full   # prints {"publ
 lib/full-run.sh merge <public_run> <hosted_run> report           # once both have finished: report/e2e-report.json
 ```
 
-`start` also reads the Server version Hosted production runs and passes it as the `hosted_server` input, for
+A Hosted candidate is a branch or tag of harklight-hosted; Hosted's leg runs as that ref. `start` also reads the Server version Hosted production runs and passes it as the `hosted_server` input, for
 the Web's cell B. `merge` adds Hosted's rows as leg `hosted`, and the Web journeys it ran on the Hosted stack as
 leg `hosted-web`.
 

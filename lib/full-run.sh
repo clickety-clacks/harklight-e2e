@@ -57,6 +57,7 @@ start() {
   gh workflow run e2e.yml -R "$E2E" -f candidate="$candidate" -f select="$select" -f change="$change" -f flag="$flag" \
     -f hosted_server="$hosted_server" >&2
   public_run=$(run_after "$E2E" e2e.yml "$since")
+  echo "started public run $public_run" >&2
 
   # The same builds for Hosted's leg, resolved the way the public run resolves them.
   local tuple hosted_run=null
@@ -64,17 +65,23 @@ start() {
   GITHUB_TOKEN=$(gh auth token) CANDIDATE=$candidate SELECT=$select node "$here/tuple.mjs" "$tuple" >/dev/null
   local suite_select
   suite_select=$(node -e 'process.stdout.write(require(process.argv[1]).suite_select)' "$tuple/tuple.json")
-  if [[ $suite_select == all || $suite_select =~ (^|,)hosted- ]]; then
+  if [[ $suite_select == all || $suite_select =~ (^|,)[[:space:]]*hosted- ]]; then
     local inputs
     inputs=$(node -e '
       const t = require(process.argv[1]), p = t.parts;
       const server = p.server.tag ?? p.server.commit, web = p.web.source === "bundled" ? "bundled" : p.web.commit;
+      // The Web journeys on the Hosted stack come from the same ref as the public run'"'"'s web leg.
+      const webSuite = t.legs.find(l => l.leg === "web")?.suite_ref ?? "main";
       process.stdout.write([`server=${server}`, `agent=${p.agent.tag}`, `web=${web}`, `select=${t.suite_select}`,
-        `web_suite=${p.web.source === "bundled" ? "main" : p.web.commit}`].join("\n"));' "$tuple/tuple.json")
+        `web_suite=${webSuite}`].join("\n"));' "$tuple/tuple.json")
     local args=()
     while IFS= read -r line; do args+=(-f "$line"); done <<<"$inputs"
+    # A Hosted candidate (a branch or tag of harklight-hosted) runs as the workflow's own ref.
+    local ref=()
+    local hosted_ref; hosted_ref=$(node -e 'const h = require(process.argv[1]).parts.hosted; process.stdout.write(h.candidate ? h.ref : "")' "$tuple/tuple.json")
+    [[ -n $hosted_ref ]] && ref=(--ref "$hosted_ref")
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    gh workflow run e2e-leg.yml -R "$HOSTED" "${args[@]}" -f correlation="$public_run" >&2
+    gh workflow run e2e-leg.yml -R "$HOSTED" ${ref[@]+"${ref[@]}"} "${args[@]}" -f correlation="$public_run" >&2
     hosted_run=$(run_after "$HOSTED" e2e-leg.yml "$since")
   fi
   rm -rf "$tuple"
@@ -96,18 +103,20 @@ merge() {
   HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status node -e '
     const fs = require("fs"), path = require("path"), e = process.env, [work] = process.argv.slice(1);
     const tuple = JSON.parse(fs.readFileSync(`${work}/tuple/tuple.json`));
-    if (e.HOSTED_RUN === "-") { fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple)); process.exit(0); }
-    const url = `https://github.com/clickety-clacks/harklight-hosted/actions/runs/${e.HOSTED_RUN}`;
+    const hostedSelected = tuple.suite_select === "all" || tuple.suite_select.split(",").some(a => a.trim().startsWith("hosted-"));
+    if (e.HOSTED_RUN === "-" && !hostedSelected) { fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple)); process.exit(0); }
+    const url = e.HOSTED_RUN === "-" ? null : `https://github.com/clickety-clacks/harklight-hosted/actions/runs/${e.HOSTED_RUN}`;
     const legs = [
-      { leg: "hosted", suite: "hosted", file: "result.json", exercises: ["server", "agent", "web", "hosted"] },
+      { leg: "hosted", suite: "hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
       { leg: "hosted-web", suite: "web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
     for (const l of legs) {
       tuple.legs.push({ leg: l.leg, suite: l.suite, repository: l.leg === "hosted" ? "harklight-hosted" : "harklight-web",
-        runs_on: "harklight-hosted runner", cell: "A", exercises: l.exercises, note: `from ${url}` });
+        runs_on: "harklight-hosted runner", cell: "A", exercises: l.exercises, note: url ? `from ${url}` : null });
       const dir = `${work}/legs/${l.leg}`, src = `${work}/hosted/${l.file}`;
       fs.mkdirSync(`${dir}/result`, { recursive: true });
-      let status = "error", detail = `the Hosted run left no ${l.file} (${e.HOSTED_STATUS})`, result = null, suiteCommit = null;
+      let status = "error", result = null, suiteCommit = null;
+      let detail = url ? `the Hosted run left no ${l.file} (${e.HOSTED_STATUS})` : "Hosted'"'"'s leg was not started for this run, though its selection includes Hosted";
       if (fs.existsSync(src)) {
         fs.copyFileSync(src, `${dir}/result/result.json`);
         result = "result/result.json";
@@ -120,7 +129,7 @@ merge() {
       }
       const repository = l.leg === "hosted" ? "harklight-hosted" : "harklight-web";
       fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({ schema: 1, leg: l.leg, suite: l.suite, repository,
-        runs_on: "harklight-hosted runner", suite_commit: suiteCommit, status, detail, note: `from ${url}`, result }, null, 2));
+        runs_on: "harklight-hosted runner", suite_commit: suiteCommit, status, detail, note: url ? `from ${url}` : null, result }, null, 2));
     }
     fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple));' "$work"
   # The public legs arrive as legs/leg-<name>/; the report finds each by its leg.json.
