@@ -14,7 +14,8 @@ suite=$(cd "$3" && pwd); mkdir -p "$4"; out=$(cd "$4" && pwd)
 work=$(mktemp -d); root=$work/stack
 mkdir -p "$out/logs" "$out/result"
 log=$out/logs/leg.log; : >"$log"
-q() { node -e 'const t=JSON.parse(require("fs").readFileSync(process.argv[1]));const f=new Function("t","return ("+process.argv[2]+")");const v=f(t);process.stdout.write(v==null?"":typeof v==="string"?v:JSON.stringify(v))' "$tuple" "$1"; }
+# q EXPR: evaluate EXPR against the tuple, with this leg's part overrides (version cell B) applied to t.parts.
+q() { LEG=$leg node -e 'const t=JSON.parse(require("fs").readFileSync(process.argv[1]));const l=t.legs.find(x=>x.leg===process.env.LEG)??{};t.parts={...t.parts,...(l.overrides??{})};const f=new Function("t","return ("+process.argv[2]+")");const v=f(t);process.stdout.write(v==null?"":typeof v==="string"?v:JSON.stringify(v))' "$tuple" "$1"; }
 
 L() { q "t.legs.find(l=>l.leg===\"$leg\").$1"; }
 status=error detail="" exit_code=null stage=start
@@ -30,7 +31,7 @@ finish() {
     const legDef = t.legs.find(l => l.leg === e.LEG) ?? {};
     const parse = s => { try { return JSON.parse(s); } catch { return null; } };
     fs.writeFileSync(`${e.OUT}/leg.json`, JSON.stringify({
-      schema: 1, leg: e.LEG, suite: legDef.suite, repository: legDef.repository, runs_on: legDef.runs_on,
+      schema: 1, leg: e.LEG, cell: legDef.cell ?? "A", of: legDef.of ?? null, suite: legDef.suite, repository: legDef.repository, runs_on: legDef.runs_on,
       suite_ref: legDef.suite_ref, suite_commit: e.SUITE_COMMIT || null, status: e.STATUS, detail: e.DETAIL,
       exit_code: e.EXIT_CODE === "null" ? null : Number(e.EXIT_CODE), server: parse(e.SERVER_JSON),
       agent: parse(e.AGENT_JSON), fixture_from: e.FIXTURE_FROM || null, note: legDef.note ?? null,
@@ -41,6 +42,9 @@ finish() {
 }
 trap finish EXIT
 
+resolve_error=$(L resolve_error)
+[[ -z $resolve_error ]] || { stage=resolve; fail "$resolve_error"; exit; }
+
 # 1. The Server under test. A release is fetched and checked against its SHA256SUMS. A commit was built by the
 #    workflow (linux-server, checked against the build's own SHA256SUMS) and arrives in HARKLIGHT_E2E_SERVER_FILE.
 #    On a Mac leg the workflow built the same commit on the runner and passes the folder in HARKLIGHT_E2E_SERVER_DIR.
@@ -49,6 +53,8 @@ server_tag=$(q 't.parts.server.tag')
 server_commit=$(q 't.parts.server.commit')
 # The version the Server under test carries, as a tag, for "the release below it".
 server_ref=${server_tag:-v$(q 't.parts.server.version')}
+# Mac legs: the workflow built every Server commit the Mac legs need, one folder per commit.
+if [[ -n ${HARKLIGHT_E2E_MAC_SERVERS:-} ]]; then HARKLIGHT_E2E_SERVER_DIR=$HARKLIGHT_E2E_MAC_SERVERS/$server_commit/server-package; fi
 if [[ -n ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then
   [[ -f $HARKLIGHT_E2E_SERVER_DIR/BUILD_INFO ]] || { fail "no Server build in $HARKLIGHT_E2E_SERVER_DIR"; exit; }
   server_pkg=$HARKLIGHT_E2E_SERVER_DIR
@@ -62,6 +68,23 @@ else
   server_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$server_json")
 fi
 
+# Version cell C for a Server: the stack starts on the Server release below the candidate and the suite upgrades
+# it to the candidate (HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE).
+under_test_pkg=$server_pkg upgrade_server_pkg=""
+start_tag=$(L 'start_server?.tag')
+if [[ -n $start_tag ]]; then
+  stage="fetch start server"
+  upgrade_server_pkg=$server_pkg
+  server_json=$(node -e 'process.stdout.write(JSON.stringify({ part: "server", tag: process.argv[1], upgrades_to: JSON.parse(process.argv[2]) }))' "$start_tag" "$server_json")
+  if [[ -n ${HARKLIGHT_E2E_MAC_SERVERS:-} ]]; then
+    server_pkg=$HARKLIGHT_E2E_MAC_SERVERS/$(L 'start_server.commit')/server-package
+    [[ -f $server_pkg/BUILD_INFO ]] || { fail "no Mac build of Server $start_tag"; exit; }
+  else
+    start_json=$("$here/fetch.sh" server "$start_tag" "$work/start" 2>>"$log") || { fail "could not fetch Server $start_tag"; exit; }
+    server_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$start_json")
+  fi
+fi
+
 # 2. The Agent from the tuple: the identities the suite enrols use it.
 stage="fetch agent"
 agent_tag=$(q 't.parts.agent.tag')
@@ -72,6 +95,18 @@ tar -xzf "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$a
 agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$agent_json")
 agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -100 | head -1)
 [[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent $agent_tag package"; exit; }
+
+# Version cell C for an Agent: the Agent release below the candidate, as the compatibility harness's baseline.
+baseline_bin=""
+baseline_tag=$(L 'baseline_agent?.tag')
+if [[ -n $baseline_tag ]]; then
+  stage="fetch baseline agent"
+  baseline_json=$("$here/fetch.sh" agent "$baseline_tag" "$work/baseline" "$platform" 2>>"$log") || { fail "could not fetch Agent $baseline_tag"; exit; }
+  tar -xzf "$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$baseline_json")" -C "$work/baseline" \
+    || { fail "could not unpack Agent $baseline_tag"; exit; }
+  baseline_bin=$(find "$work/baseline" -type f -name harklight-agent -perm -100 | head -1)
+  [[ -n $baseline_bin ]] || { fail "no harklight-agent binary in the Agent $baseline_tag package"; exit; }
+fi
 
 # The Server release the one under test replaces, for suites that install or upgrade from it: the newest
 # published release numbered below the Server under test. Only suites that use it need it, so a failed lookup
@@ -88,7 +123,7 @@ if [[ $(L stack) == true ]]; then
   stage="fetch fixture"
   current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
     || { fail "could not resolve the latest Server release"; exit; }
-  if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$server_pkg; else
+  if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$under_test_pkg; else
     current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
       || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
   fi
@@ -107,13 +142,16 @@ if [[ $(L stack) == true ]]; then
 
   # 4. A Web candidate is built from its commit and laid over the Server's bundled Web.
   stage="web"
-  web_opt=()
+  web_opt=() web_dist=""
   if [[ $(q 't.parts.web.source') == commit ]]; then
     web_commit=$(q 't.parts.web.commit')
     ( git clone -q https://github.com/clickety-clacks/harklight-web "$work/web" && cd "$work/web" && git checkout -q "$web_commit" \
       && npm ci --no-audit --no-fund && npm run build ) >>"$log" 2>&1 || { fail "could not build Web $web_commit"; exit; }
-    web_opt=(--web "$work/web/dist")
+    web_opt=(--web "$work/web/dist") web_dist=$work/web/dist
   fi
+  # Version cell C for the Web: the stack starts on the bundled Web; the suite lays the candidate over it.
+  upgrade_web_dist=""
+  if [[ $(L upgrade) == web ]]; then upgrade_web_dist=$work/web/dist web_opt=() web_dist=""; fi
 
   # 5. Start the stack, with the fixture's push capture sink (stack.json servers.main.push_sink).
   stage="stack up"
@@ -122,7 +160,7 @@ if [[ $(L stack) == true ]]; then
   server_json=$(node -e '
     const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
     const f = JSON.parse(process.argv[2]);
-    process.stdout.write(JSON.stringify({ tag: f.tag, version: s.version, package_sha256: s.package_sha256, source_commit: s.source_commit }));' \
+    process.stdout.write(JSON.stringify({ tag: f.tag, version: s.version, package_sha256: s.package_sha256, source_commit: s.source_commit, ...(f.upgrades_to ? { upgrades_to: f.upgrades_to } : {}) }));' \
     "$root/stack.json" "$server_json")
 
 fi
@@ -140,10 +178,12 @@ elif [[ ! -x $suite/$entry && -z $adapter ]]; then
   status=error detail="$entry is not executable"
 else
   ( cd "$suite" && HARKLIGHT_E2E_SUITE=$(L suite) HARKLIGHT_E2E_STACK_TOOL=${fixture:-} HARKLIGHT_E2E_AGENT=$agent_bin \
-      HARKLIGHT_E2E_SERVER_PACKAGE=$server_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
+      HARKLIGHT_E2E_SERVER_PACKAGE=$under_test_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
       HARKLIGHT_E2E_AGENT_PACKAGE=$agent_pkg HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
-      HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here \
-      "$runner" --stack "$root/stack.json" --select "$(q 't.suite_select')" --out "$out/result" ) \
+      HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here HARKLIGHT_E2E_LEG=$leg HARKLIGHT_E2E_CELL=$(L cell) \
+      HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE=$upgrade_server_pkg HARKLIGHT_E2E_UPGRADE_WEB_DIST=${upgrade_web_dist:-} HARKLIGHT_E2E_WEB_DIST=${web_dist:-} \
+      HARKLIGHT_E2E_PREVIOUS_APP_COMMIT=$(L 'previous_app?.commit') HARKLIGHT_E2E_BASELINE_AGENT=$baseline_bin \
+      "$runner" --stack "$root/stack.json" --select "$(q "t.legs.find(l=>l.leg===\"$leg\").select ?? t.suite_select")" --out "$out/result" ) \
     >"$out/logs/suite.log" 2>&1
   exit_code=$?
   if [[ ! -f $out/result/result.json ]]; then status=error detail="the suite exited $exit_code without writing result.json"

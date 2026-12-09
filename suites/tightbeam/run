@@ -40,6 +40,9 @@ if c2.sh(["bash", "compat/harklight/fetch.sh", "--legacy", legacy], log):
     stop("could not fetch the legacy releases compat/harklight uses for pre-0.2 messages")
 args = ["--tightbeam-package", package, "--agent-binary", os.environ["HARKLIGHT_E2E_AGENT"],
         "--server-tarball", os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], "--legacy-dir", legacy]
+# Version cell C for an Agent: the harness's in-place upgrade from the Agent release below the candidate, and back.
+if os.environ.get("HARKLIGHT_E2E_BASELINE_AGENT"):
+    args += ["--baseline-agent-binary", os.environ["HARKLIGHT_E2E_BASELINE_AGENT"]]
 # An Agent older than the current release may lack the person commands; the current Agent plays the person.
 current_agent = json.loads(subprocess.run(["node", f"{os.environ['HARKLIGHT_E2E_LIB']}/window.mjs", "agent", "--current"],
                                           capture_output=True, text=True).stdout or "[{}]")[0].get("tag")

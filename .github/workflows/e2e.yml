@@ -34,6 +34,7 @@ jobs:
     outputs:
       legs: ${{ steps.tuple.outputs.legs }}
       mac_legs: ${{ steps.tuple.outputs.mac_legs }}
+      mac_server_commits: ${{ steps.tuple.outputs.mac_server_commits }}
       server_commit: ${{ steps.tuple.outputs.server_commit }}
       server_source: ${{ steps.tuple.outputs.server_source }}
     steps:
@@ -54,6 +55,10 @@ jobs:
             process.stdout.write(JSON.stringify(l.filter(x => x.runs_on.startsWith("xcode") === mac)))' "$all" "$1"; }
           echo "legs=$(pick linux)" >> "$GITHUB_OUTPUT"
           echo "mac_legs=$(pick mac)" >> "$GITHUB_OUTPUT"
+          # Every Server commit a Mac leg starts or upgrades to: the Server under test, a cell's previous Server.
+          echo "mac_server_commits=$(node -e 'const t = require("./tuple/tuple.json");
+            const c = t.legs.filter(l => l.runs_on.startsWith("xcode")).flatMap(l => [(l.overrides?.server ?? t.parts.server).commit, l.start_server?.commit]);
+            process.stdout.write(JSON.stringify([...new Set(c.filter(Boolean))]))')" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
           cat tuple/tuple.json
@@ -139,23 +144,29 @@ jobs:
           path: legs/${{ matrix.leg }}
 
   # The Mac legs need a Server built on a Mac from the commit under test (release packages are Linux builds).
-  # Built once per commit, cached, and handed to every Mac leg.
+  # Built once per commit (the Server under test, and any previous Server a version cell starts on), cached, and
+  # handed to every Mac leg.
   mac-server:
     needs: resolve
-    if: needs.resolve.outputs.mac_legs != '[]'
+    if: needs.resolve.outputs.mac_server_commits != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(needs.resolve.outputs.mac_server_commits) }}
+    name: "mac-server ${{ matrix.commit }}"
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: clickety-clacks/harklight-server
-          ref: ${{ needs.resolve.outputs.server_commit }}
+          ref: ${{ matrix.commit }}
           path: server-src
       - id: cache
         uses: actions/cache@v4
         with:
           path: server-package
-          key: e2e-server-macos-arm64-${{ needs.resolve.outputs.server_commit }}
+          key: e2e-server-macos-arm64-v2-${{ matrix.commit }}
       - id: toolchain
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -176,7 +187,7 @@ jobs:
       - run: tar -czf mac-server.tar.gz server-package
       - uses: actions/upload-artifact@v4
         with:
-          name: mac-server
+          name: mac-server-${{ matrix.commit }}
           path: mac-server.tar.gz
 
   mac-leg:
@@ -208,9 +219,14 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: mac-server
-          path: .
-      - run: if [ -f mac-server.tar.gz ]; then tar -xzf mac-server.tar.gz; fi
+          pattern: mac-server-*
+          path: mac-servers
+      - name: Unpack the Mac Servers, one folder per commit
+        run: |
+          for a in mac-servers/mac-server-*/mac-server.tar.gz; do
+            [ -f "$a" ] || continue
+            d=mac-servers/$(basename "$(dirname "$a")" | sed 's/^mac-server-//'); mkdir -p "$d" && tar -xzf "$a" -C "$d"
+          done
       - uses: actions/checkout@v4
         id: suite
         continue-on-error: true
@@ -224,7 +240,7 @@ jobs:
           SUITE_CHECKOUT: ${{ steps.suite.outcome }}
         run: |
           mkdir -p suite
-          HARKLIGHT_E2E_SERVER_DIR="$PWD/server-package" lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
+          HARKLIGHT_E2E_MAC_SERVERS="$PWD/mac-servers" lib/leg.sh tuple/tuple.json "$LEG" suite "legs/$LEG"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

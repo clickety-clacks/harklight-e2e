@@ -34,6 +34,12 @@ README.
 | `HARKLIGHT_E2E_SERVER_PACKAGE` | The Server under test, for suites that bring up Servers of their own. On Linux legs, the checksum-verified `.tar.gz`: the release file, or for a Server candidate given as a commit, the package the run built from it; on Mac legs, the package folder built on the runner from the same commit |
 | `HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE` | Path to the Server release that the Server under test replaces (checksum-verified `.tar.gz`): the newest published release numbered below the Server under test. For install and upgrade journeys. Empty if it could not be fetched, and always empty on Mac legs (a Linux package cannot run there); a journey that needs it then reports `not_run` |
 | `HARKLIGHT_E2E_AGENT_PACKAGE` | Path to the Agent release archive under test (checksum-verified `.tar.gz`; `HARKLIGHT_E2E_AGENT` is the binary inside it) |
+| `HARKLIGHT_E2E_LEG`, `HARKLIGHT_E2E_CELL` | The leg's name, and its version cell (below): `A`, `B` or `C` |
+| `HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE` | Cell C for a Server only. The stack in `stack.json` runs the Server release below the candidate; this is the candidate, the same file as `HARKLIGHT_E2E_SERVER_PACKAGE`. The suite makes its client's state on the old Server, runs `stack upgrade --root R --server-package "$HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE"`, then checks the same messages, answers and chat in its client. When `HARKLIGHT_E2E_WEB_DIST` is set, pass `--web "$HARKLIGHT_E2E_WEB_DIST"` to the upgrade too, so the Web under test stays laid over the new Server. Empty in every other leg |
+| `HARKLIGHT_E2E_WEB_DIST` | The built `dist` folder of a Web candidate, which the runner laid over the Server with `stack up --web`. Empty when the Web is the Server's bundled one |
+| `HARKLIGHT_E2E_UPGRADE_WEB_DIST` | Cell C for the Web only. The stack runs the Server's bundled Web; this is the candidate's built `dist` folder. The suite signs in and leaves drafts in one browser profile, runs `stack upgrade --root R --server-package "$HARKLIGHT_E2E_SERVER_PACKAGE" --web "$HARKLIGHT_E2E_UPGRADE_WEB_DIST"`, then checks, in the same profile, that it is still signed in and the drafts are kept. Empty in every other leg |
+| `HARKLIGHT_E2E_PREVIOUS_APP_COMMIT` | Cell C for the app only. The harklight-app commit on public TestFlight (the tip of `public-testflight`). The suite builds that commit for the simulator itself, installs it on the simulator, makes its state, installs the candidate over it, relaunches and checks the old messages still show (UP-03). Empty in every other leg |
+| `HARKLIGHT_E2E_BASELINE_AGENT` | Cell C for an Agent only, read by the `tightbeam` adapter: the `harklight-agent` binary of the Agent release below the candidate, passed to the compatibility harness as `--baseline-agent-binary` (its `upgrade.*` checks) |
 | `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
 
 **Who owns the stack.** The runner starts the stack (`up`) before the call and removes it (`down`)
@@ -41,6 +47,29 @@ after. The suite may change it through the fixture's verbs while it runs, but do
 The exception is the runner's own adapter legs in this repository (`suites/`), which wrap existing
 checks that start their own Servers: the runner starts no stack for them, and the `--stack` path it
 passes does not exist.
+
+## Version cells
+
+A release run (`--select full` in the runner) runs three kinds of cell, as section 5 of the design sets out.
+Every cell is an ordinary leg with the same entry point; the runner chooses what the leg runs against.
+
+| Cell | What the leg runs against | Selection the suite gets |
+|---|---|---|
+| A | The tuple: the candidate and everything else current | The run's selection |
+| B | The tuple with one neighbour at its previous release (the release before the one marked latest). Its tests come from that neighbour's own version, falling back to `main` | The run's selection |
+| C | An upgrade from the previous release to the candidate, made by the suite itself with the variables above | `upgrade`, except the `tightbeam` cell C for an Agent, which runs the harness with its baseline under the run's selection |
+
+The cells for each part under test:
+
+| Releasing | Cell B | Cell C |
+|---|---|---|
+| Server | `agent` and `tightbeam` with the previous Agent | `agent`, `web`, `ios-iphone`, `ios-ipad` from the Server release below the candidate (`HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE`) |
+| Agent | `agent` with the previous Server; `tightbeam` with the previous Tightbeam | `tightbeam` with the Agent release below the candidate as the baseline (`HARKLIGHT_E2E_BASELINE_AGENT`) |
+| Web | `web` with the Server version on Hosted production, when it differs from the latest release (not yet run: it needs that version as an input) | `web` from the bundled Web (`HARKLIGHT_E2E_UPGRADE_WEB_DIST`) |
+| App | `app-lib`, `ios-iphone`, `ios-ipad` with the previous Server | `ios-iphone`, `ios-ipad` from the public TestFlight build (`HARKLIGHT_E2E_PREVIOUS_APP_COMMIT`) |
+
+A suite with no `upgrade` test passes a cell C leg with no rows; the report says no test ran there. On Mac
+legs every Server, previous ones included, is built on the runner from that release's commit.
 
 ## Output: `<out>/result.json`
 
