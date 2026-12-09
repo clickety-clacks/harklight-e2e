@@ -1,0 +1,26 @@
+# Background runs: after merges to the main branch of the Server, Agent, Web or app, one targeted e2e run of
+# those commits, over the areas their changed paths map to (each repository's e2e/areas.toml). A tick that finds
+# another e2e run queued or in progress starts nothing; the next tick picks the merges up. Never a required check:
+# no other repository's CI waits on it.
+name: watch
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node lib/watch.mjs
