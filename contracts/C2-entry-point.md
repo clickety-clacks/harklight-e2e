@@ -64,7 +64,7 @@ The cells for each part under test:
 | Releasing | Cell B | Cell C |
 |---|---|---|
 | Server | `agent` and `tightbeam` with the previous Agent; and for every supported API version, that version's last released clients ([api-versions.md](api-versions.md)): `agent` with its Agent, `tightbeam` with its Tightbeam and Agent, `web` with its Web, `app-lib`, `ios-iphone` and `ios-ipad` with its app. These old-client cells are report only | `agent`, `web`, `ios-iphone`, `ios-ipad` from the Server release below the candidate (`HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE`) |
-| Agent | `agent` with the previous Server; `tightbeam` with the previous Tightbeam | `tightbeam` with the Agent release below the candidate as the baseline (`HARKLIGHT_E2E_BASELINE_AGENT`) |
+| Agent | `agent` with the previous Server; `tightbeam` with the previous Tightbeam (report only: whether that Tightbeam version still works with the candidate) | `tightbeam` with the Agent release below the candidate as the baseline (`HARKLIGHT_E2E_BASELINE_AGENT`) |
 | Web | `web` with the Server version on Hosted production, when it differs from the latest release (the run's `hosted_server` input, which `lib/full-run.sh` fills in) | `web` from the bundled Web (`HARKLIGHT_E2E_UPGRADE_WEB_DIST`) |
 | App | `app-lib`, `ios-iphone`, `ios-ipad` with the previous Server | `ios-iphone`, `ios-ipad` from the public TestFlight build (`HARKLIGHT_E2E_PREVIOUS_APP_COMMIT`) |
 
