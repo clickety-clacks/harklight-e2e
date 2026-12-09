@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""The `guidance` area: the Server's guidance check, run as a leg (contract C2).
+
+Run from a checkout of harklight-server at the Server under test. It calls that checkout's
+e2e/guidance-check unchanged, which fails when agent-facing Server code changed and the guidance
+agents read did not (its path lists are [areas.guidance] in the Server's e2e/areas.toml). The
+change compared is the run's own harklight-server range when its change names one (as background
+runs do), otherwise the Server under test against its merge-base on main. Needs no stack.
+"""
+import os, re, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+a = c2.options()
+if not c2.selected(a.select, "guidance"):
+    sys.exit(c2.empty(a, "guidance"))
+
+t = c2.tuple_doc()
+server = t["parts"]["server"]
+NAME = "GD-01 Guidance changes with agent-facing Server code"
+row = c2.row(NAME, ["guidance"])
+res = c2.Result(a, "guidance", {"server": server.get("version")}, {"main": {"version": server.get("version"),
+                "package_sha256": None, "source_commit": server.get("commit")}}, [row])
+
+head, commit = c2.head() or "", server.get("commit") or ""
+if not commit or not head.startswith(commit[:12]) and not commit.startswith(head[:12]):
+    row["detail"] = f"the Server under test ({server.get('tag') or commit[:12] or '?'}) has no e2e/guidance-check"
+    res.set_rows([row])
+    sys.exit(res.finish())
+
+cmd = ["./e2e/guidance-check"]
+m = re.search(r"harklight-server@([0-9a-f]{7,40})\.\.", t.get("change") or "")
+if m:
+    cmd += ["--base", m.group(1)]
+p = subprocess.run(cmd, capture_output=True, text=True)
+with open(os.path.join(a.out, "guidance.log"), "w") as f:
+    f.write(p.stdout + p.stderr)
+lines = [l for l in (p.stdout + p.stderr).splitlines() if l.strip()]
+row.update(status="pass" if p.returncode == 0 else "fail", detail=lines[-1] if lines else f"exit {p.returncode}",
+           evidence="guidance.log")
+res.set_rows([row])
+sys.exit(res.finish())
