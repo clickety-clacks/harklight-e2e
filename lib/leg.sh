@@ -25,7 +25,7 @@ finish() {
   [[ -f $root/stack.json ]] && { python3 "$fixture" down --root "$root" >>"$log" 2>&1 || true; }
   rm -rf "$work"
   STATUS=$status DETAIL=$detail EXIT_CODE=$exit_code LEG=$leg OUT=$out SERVER_JSON=${server_json:-null} \
-  AGENT_JSON=${agent_json:-null} FIXTURE_FROM=${fixture_from:-} SUITE_COMMIT=$([[ -d $suite/.git ]] && git -C "$suite" rev-parse --verify -q HEAD) \
+  AGENT_JSON=${agent_json:-null} FIXTURE_FROM=${fixture_from:-} LEG_NOTE=${leg_note:-} SUITE_COMMIT=$([[ -d $suite/.git ]] && git -C "$suite" rev-parse --verify -q HEAD) \
   node -e '
     const fs = require("fs"), e = process.env, t = JSON.parse(fs.readFileSync(process.argv[1]));
     const legDef = t.legs.find(l => l.leg === e.LEG) ?? {};
@@ -34,7 +34,7 @@ finish() {
       schema: 1, leg: e.LEG, cell: legDef.cell ?? "A", of: legDef.of ?? null, suite: legDef.suite, repository: legDef.repository, runs_on: legDef.runs_on,
       suite_ref: legDef.suite_ref, suite_commit: e.SUITE_COMMIT || null, status: e.STATUS, detail: e.DETAIL,
       exit_code: e.EXIT_CODE === "null" ? null : Number(e.EXIT_CODE), server: parse(e.SERVER_JSON),
-      agent: parse(e.AGENT_JSON), fixture_from: e.FIXTURE_FROM || null, note: legDef.note ?? null,
+      agent: parse(e.AGENT_JSON), fixture_from: e.FIXTURE_FROM || null, note: [legDef.note, e.LEG_NOTE].filter(Boolean).join("; ") || null,
       result: fs.existsSync(`${e.OUT}/result/result.json`) ? "result/result.json" : null,
     }, null, 2) + "\n");' "$tuple"
   echo "LEG $leg $status $detail"
@@ -177,7 +177,16 @@ if [[ $(L stack) == true ]]; then
   # 5. Start the stack, with the fixture's push capture sink (stack.json servers.main.push_sink).
   stage="stack up"
   env_opt=()
-  while IFS= read -r setting || [[ -n $setting ]]; do [[ -n $setting ]] && env_opt+=(--env "$setting"); done < <(q "(t.legs.find(l=>l.leg===\"$leg\").server_env ?? []).join(\"\\n\")")
+  while IFS= read -r setting || [[ -n $setting ]]; do
+    [[ -n $setting ]] || continue
+    # Durable sign-in (S1) makes the Server refuse the one-use sign-in link, so the suite can sign in only
+    # with a code. A fixture older than `owner sign-in-code` cannot make one: the leg runs without S1.
+    if [[ $setting == ATTENTION_SERVER_SIGN_IN_S1=* ]] && ! grep -q 'sign-in-code' "$fixture"; then
+      leg_note="run without durable sign-in (S1): the fixture from $fixture_from cannot make a sign-in code"
+      echo "$leg_note" >>"$log"; continue
+    fi
+    env_opt+=(--env "$setting")
+  done < <(q "(t.legs.find(l=>l.leg===\"$leg\").server_env ?? []).join(\"\\n\")")
   python3 "$fixture" up --root "$root" --server-package "$server_pkg" --push-sink ${web_opt[@]+"${web_opt[@]}"} ${env_opt[@]+"${env_opt[@]}"} >>"$log" 2>&1 \
     || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
   server_json=$(node -e '
