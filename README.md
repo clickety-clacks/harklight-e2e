@@ -14,6 +14,7 @@ point, so each part's tests run from that part's own version.
 | C1 | `stack.json` and the stack fixture's verbs | `scripts/e2e-stack/README.md` in harklight-server |
 | C2 | The suite entry point `e2e/run --stack <stack.json> --select <areas\|all> --out <dir>` and the `result.json` it writes | [`contracts/C2-entry-point.md`](contracts/C2-entry-point.md), [`contracts/result.schema.json`](contracts/result.schema.json) |
 | C3 | The area names every suite and every `e2e/areas.toml` uses | [`contracts/C3-areas.md`](contracts/C3-areas.md), [`contracts/areas.json`](contracts/areas.json) |
+| | The supported API versions and the last released client of each | [`contracts/api-versions.md`](contracts/api-versions.md), [`contracts/api-versions.json`](contracts/api-versions.json) |
 
 ## Which builds a run uses
 
@@ -43,6 +44,10 @@ Runs start only by manual dispatch or on a schedule. Pull requests to this repos
 workflow, and the workflows hold no secrets. This repository's runs use only GitHub's standard hosted runners; Hosted's private leg runs from
 its own repository.
 A failing leg reports its failure and the other legs carry on.
+
+A Server release run also runs, for every API version the Server supports, that version's last released clients
+against the candidate ([old-client cells](contracts/api-versions.md)). They are report only: listed in the report and
+the summary, not counted in its verdict.
 
 ## Starting a run
 
@@ -93,6 +98,7 @@ What a run does:
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
    | `guidance` | The Server's guidance check: fails when agent-facing Server code changed and its guidance did not ([adapter](suites/guidance/run)) | harklight-server `e2e/guidance-check` |
+   | `mixed-version` | Clients of different API versions on one stack and one account (MV journeys, [suite](suites/mixed-version/run)) | this repository |
 
    The Mac legs, one after another in a single job on one standard `xcode-27` runner, so a run takes one
    of the organisation's few concurrent macOS runners (a failing leg reports and the next one runs):

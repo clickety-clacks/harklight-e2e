@@ -63,7 +63,7 @@ The cells for each part under test:
 
 | Releasing | Cell B | Cell C |
 |---|---|---|
-| Server | `agent` and `tightbeam` with the previous Agent | `agent`, `web`, `ios-iphone`, `ios-ipad` from the Server release below the candidate (`HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE`) |
+| Server | `agent` and `tightbeam` with the previous Agent; and for every supported API version, that version's last released clients ([api-versions.md](api-versions.md)): `agent` with its Agent, `tightbeam` with its Tightbeam and Agent, `web` with its Web, `app-lib`, `ios-iphone` and `ios-ipad` with its app. These old-client cells are report only | `agent`, `web`, `ios-iphone`, `ios-ipad` from the Server release below the candidate (`HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE`) |
 | Agent | `agent` with the previous Server; `tightbeam` with the previous Tightbeam | `tightbeam` with the Agent release below the candidate as the baseline (`HARKLIGHT_E2E_BASELINE_AGENT`) |
 | Web | `web` with the Server version on Hosted production, when it differs from the latest release (the run's `hosted_server` input, which `lib/full-run.sh` fills in) | `web` from the bundled Web (`HARKLIGHT_E2E_UPGRADE_WEB_DIST`) |
 | App | `app-lib`, `ios-iphone`, `ios-ipad` with the previous Server | `ios-iphone`, `ios-ipad` from the public TestFlight build (`HARKLIGHT_E2E_PREVIOUS_APP_COMMIT`) |
@@ -134,6 +134,7 @@ but should be written whenever the suite knows them.
 | `operations[].stands_in` | Outside services replaced by a test mode or a capture sink (`apns`, `email`, `stripe`). Everything Harklight's own is real |
 | `operations[].checks` | Optional. The individual assertions, `{pass, detail}`, as in `compat/harklight` |
 | `passed` | `true` only if every row is `pass`. A `not_run` row counts against the result |
+| `note` | Optional. Why the suite left selected tests out because they do not apply to what is under test (a journey for a Server feature the Server under test predates). The runner shows it with the leg |
 
 ## Exit code
 
