@@ -52,6 +52,8 @@ for version in ("0.1.49", "0.2.16"):
         stop(f"could not unpack Server {version}")
 if c2.sh(["tar", "-xzf", os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], "-C", packages], log):
     stop("could not unpack the Server under test")
+# The release-gate step hashes the archive next to the unpacked package, as the history workflow leaves it.
+shutil.copy(os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], packages)
 for name in os.listdir(packages):
     info = os.path.join(packages, name, "BUILD_INFO")
     if name.startswith("harklight-server-") and os.path.exists(info):
