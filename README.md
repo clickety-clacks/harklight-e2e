@@ -78,7 +78,7 @@ leg `hosted-web`.
 What a run does:
 
 1. **resolve** works out the tuple (`tuple.json`) and the legs.
-2. Each **leg** runs on its own runner. It downloads the Server and Agent and checks them against their
+2. Each Linux **leg** runs on its own runner; the Mac legs share one (below). It downloads the Server and Agent and checks them against their
    `SHA256SUMS`, takes the stack fixture from the Server release marked latest (or the Server's `main`
    until a release carries it), starts a stack, runs the leg's suite through its
    [entry point](contracts/C2-entry-point.md), and stops the stack. Each leg's tests come from the
@@ -93,7 +93,8 @@ What a run does:
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
 
-   The Mac legs, each on its own standard `xcode-27` runner:
+   The Mac legs, one after another in a single job on one standard `xcode-27` runner, so a run takes one
+   of the organisation's few concurrent macOS runners (a failing leg reports and the next one runs):
 
    | Leg | Runs | Tests from |
    |---|---|---|
@@ -102,8 +103,8 @@ What a run does:
    | `ios-ipad` | The app on an iPad simulator | harklight-app |
 
    Server release packages are Linux builds, so the Mac legs run a Server built on a Mac from the commit of the
-   Server under test ([`lib/build-server-macos.sh`](lib/build-server-macos.sh)). It is built once per run,
-   cached by commit, and shared by the three Mac legs; `stack.json` records the commit instead of a package
+   Server under test ([`lib/build-server-macos.sh`](lib/build-server-macos.sh)). It is built once per commit and
+   cached (a build job runs only for a commit with no cached build), and shared by the Mac legs; `stack.json` records the commit instead of a package
    sha256. The Agent is its released macOS build. The app suite builds the app for the simulator itself,
    unsigned. For the app, "current" is the tip of the `public-testflight` branch.
 
