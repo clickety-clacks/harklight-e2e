@@ -163,7 +163,9 @@ if [[ $(L stack) == true ]]; then
 
   # 5. Start the stack, with the fixture's push capture sink (stack.json servers.main.push_sink).
   stage="stack up"
-  python3 "$fixture" up --root "$root" --server-package "$server_pkg" --push-sink ${web_opt[@]+"${web_opt[@]}"} >>"$log" 2>&1 \
+  env_opt=()
+  while IFS= read -r setting || [[ -n $setting ]]; do [[ -n $setting ]] && env_opt+=(--env "$setting"); done < <(q "(t.legs.find(l=>l.leg===\"$leg\").server_env ?? []).join(\"\\n\")")
+  python3 "$fixture" up --root "$root" --server-package "$server_pkg" --push-sink ${web_opt[@]+"${web_opt[@]}"} ${env_opt[@]+"${env_opt[@]}"} >>"$log" 2>&1 \
     || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
   server_json=$(node -e '
     const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
