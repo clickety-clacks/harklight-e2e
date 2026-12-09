@@ -79,8 +79,8 @@ What a run does:
 
 1. **resolve** works out the tuple (`tuple.json`) and the legs.
 2. Each Linux **leg** runs on its own runner; the Mac legs share one (below). It downloads the Server and Agent and checks them against their
-   `SHA256SUMS`, takes the stack fixture from the Server release marked latest (or the Server's `main`
-   until a release carries it), starts a stack, runs the leg's suite through its
+   `SHA256SUMS`, takes the stack fixture from the Server candidate under test when its package carries one, else from the
+   Server release marked latest (or the Server's `main` until a release carries it), starts a stack, runs the leg's suite through its
    [entry point](contracts/C2-entry-point.md), and stops the stack. Each leg's tests come from the
    version of that part under test (for the Web bundled in a Server, the Web commit that Server
    release names), or from `main` while that version has no `e2e/run`.

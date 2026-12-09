@@ -127,24 +127,38 @@ if [[ -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then  # Mac legs run a Server built o
 fi
 
 if [[ $(L stack) == true ]]; then
-  # 3. The stack fixture: from the Server release marked latest, or the Server's main until a release carries it.
+  # 3. The stack fixture. A Server commit or candidate under test brings its own when its package carries one;
+  #    otherwise it comes from the Server release marked latest, or the Server's main until a release carries it.
   stage="fetch fixture"
-  current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
-    || { fail "could not resolve the latest Server release"; exit; }
-  if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$under_test_pkg; else
-    current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
-      || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
-  fi
   mkdir -p "$work/fixture"
-  member=$(tar -tzf "$current_pkg" | grep -E '(^|/)fixtures/e2e-stack/stack$' | head -1 || true)
-  if [[ -n $member ]]; then
-    tar -xzf "$current_pkg" -C "$work/fixture" "$member" || { fail "could not unpack the fixture from $current_tag"; exit; }
-    fixture=$work/fixture/$member fixture_from="harklight-server $current_tag"
-  else
-    fixture=$work/fixture/stack
-    curl -fsSL -o "$fixture" https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack \
-      || { fail "could not fetch the stack fixture"; exit; }
-    fixture_from="harklight-server main ($current_tag does not carry it yet)"
+  fixture=""
+  # A candidate given as a tag counts too, unless this leg runs an older Server in its place (cell B).
+  if [[ -z $server_tag || ( $(q 't.parts.server.candidate') == true && -z $(L 'overrides?.server') ) ]]; then
+    if [[ -d $under_test_pkg && -f $under_test_pkg/fixtures/e2e-stack/stack ]]; then
+      cp "$under_test_pkg/fixtures/e2e-stack/stack" "$work/fixture/stack" && fixture=$work/fixture/stack
+    elif [[ -f $under_test_pkg ]]; then
+      member=$(tar -tzf "$under_test_pkg" | grep -E '(^|/)fixtures/e2e-stack/stack$' | head -1 || true)
+      [[ -n $member ]] && tar -xzf "$under_test_pkg" -C "$work/fixture" "$member" && fixture=$work/fixture/$member
+    fi
+    [[ -n $fixture ]] && fixture_from="harklight-server ${server_tag:-${server_commit:0:12}} (the Server under test)"
+  fi
+  if [[ -z $fixture ]]; then
+    current_tag=$(node "$here/window.mjs" server --current | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0))[0].tag)') \
+      || { fail "could not resolve the latest Server release"; exit; }
+    if [[ $current_tag == "$server_tag" && -z ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then current_pkg=$under_test_pkg; else
+      current_pkg=$( ("$here/fetch.sh" server current "$work/current" 2>>"$log") | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)') \
+        || { fail "could not fetch the latest Server release $current_tag for its fixture"; exit; }
+    fi
+    member=$(tar -tzf "$current_pkg" | grep -E '(^|/)fixtures/e2e-stack/stack$' | head -1 || true)
+    if [[ -n $member ]]; then
+      tar -xzf "$current_pkg" -C "$work/fixture" "$member" || { fail "could not unpack the fixture from $current_tag"; exit; }
+      fixture=$work/fixture/$member fixture_from="harklight-server $current_tag"
+    else
+      fixture=$work/fixture/stack
+      curl -fsSL -o "$fixture" https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack \
+        || { fail "could not fetch the stack fixture"; exit; }
+      fixture_from="harklight-server main ($current_tag does not carry it yet)"
+    fi
   fi
   chmod +x "$fixture"
 
