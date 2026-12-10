@@ -38,7 +38,7 @@ JOURNEYS = [(MV05, [AREA]), (MV06, [AREA, "feed"])]
 # carries the feature (set it when that release ships; null until then); `path` (and `contains`) is how its
 # source shows it, for commits and releases alike.
 FEATURES = {
-    "server-api-versions": {"part": "server", "repository": "harklight-server", "first_release": None,
+    "server-api-versions": {"part": "server", "repository": "harklight-server", "first_release": "0.2.51",
                             "path": "lib/attention_server/api_versions.ex"},
     "agent-skips-unknown-kinds": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
                                   "path": "src/v2/feed.rs", "contains": "skipped unknown live-update kind"},
