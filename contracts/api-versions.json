@@ -6,10 +6,17 @@
       "version": "2026-12-09",
       "summary": "Baseline: the wire as Server 0.2.48 serves it. Every client that sends no version speaks it.",
       "clients": {
-        "agent": "v0.2.18",
+        "agent": "v0.2.22",
         "web": "01908404a6ff81d2bddb2f82b1c322ab68ea6f8c",
         "app": "f44a2b0ef16a290e76824b7e4fda5a9de445e9c1",
         "tightbeam": "v0.1.17+7393"
+      }
+    },
+    {
+      "version": "2026-12-11",
+      "summary": "Grouped questions: a request can ask several questions, each answered on its own (terminal.outcome kind groups).",
+      "clients": {
+        "agent": "v0.2.23"
       }
     }
   ]
