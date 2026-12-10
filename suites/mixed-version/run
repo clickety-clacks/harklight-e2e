@@ -60,7 +60,7 @@ JOURNEYS = [(MV01, [AREA, "feed"]), (MV02, [AREA, "inbox"]), (MV03, [AREA, "inbo
 FEATURES = {
     "server-api-versions": {"part": "server", "repository": "harklight-server", "first_release": "0.2.51",
                             "path": "lib/attention_server/api_versions.ex"},
-    "server-seen-acknowledged": {"part": "server", "repository": "harklight-server", "first_release": None,
+    "server-seen-acknowledged": {"part": "server", "repository": "harklight-server", "first_release": "0.2.54",
                                  "path": "lib/attention_server/api_versions/seen_acknowledged_split.ex"},
     "agent-declares-version": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
                                "path": "src/v2.rs", "contains": "HARKLIGHT_API_VERSION"},
