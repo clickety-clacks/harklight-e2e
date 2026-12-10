@@ -515,6 +515,15 @@ def mv03(check):
         _, old_item = item_of(phone, item_id, None)
         check(old_item.get("seen") is not True and "viewed" not in old_item,
               f"a baseline read shows it not acknowledged and nothing of viewing: seen {old_item.get('seen')!r}")
+        # Agents read nothing of viewing either: the sent message, read at each version, is as it was.
+        bot = Client("mv-bot")
+        _, _, r_old = bot.request("GET", f"/v2/agent/messages/{item_id}")
+        _, _, r_new = bot.request("GET", f"/v2/agent/messages/{item_id}", version=SPLIT)
+        om, nm = (r_old or {}).get("message") or {}, (r_new or {}).get("message") or {}
+        check(om and om.get("seen") is not True and not om.get("terminal"),
+              f"a baseline Agent read after the view: seen {om.get('seen')!r}, terminal {om.get('terminal')!r}")
+        check(nm and "seen" not in nm and nm.get("acknowledged") is not True and not nm.get("terminal"),
+              f"a new Agent read after the view: seen member {'seen' in nm}, acknowledged {nm.get('acknowledged')!r}, terminal {nm.get('terminal')!r}")
         sentinel = send_fyi("mv-bot", f"MV-03 sentinel {time.time_ns()}")
         for l in (old, new):
             check(l.wait(lambda v: v["kind"] == "message" and v["data"]["item_id"] == sentinel), f"{l.label} heard the sentinel")
