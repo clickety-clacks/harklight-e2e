@@ -45,7 +45,7 @@ AREA = "api-version"
 MV05 = "MV-05 the Server resolves a declared API version and every reply carries the version applied"
 # The Seen/Acknowledged API version: the date its Server change merges. The e2e owner sets it in the same change
 # that confirms the journeys against that Server; until then a Server carrying the change fails MV-01..04.
-SPLIT = "2026-12-11"
+SPLIT = "2026-12-12"
 MV01 = "MV-01 a baseline Agent and a new Agent each hear a new client's Acknowledge in their own version"
 MV02 = "MV-02 a baseline client's Seen tap shows as Acknowledged and Seen on a new client"
 MV03 = "MV-03 a new client's Seen (viewed) reaches another new client and no Agent"
