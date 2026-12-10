@@ -6,6 +6,13 @@ The runner starts the stack; this suite enrols a person's device and an agent on
 or `?api_version=` where a header cannot be set). The versions and the released clients of each are in
 contracts/api-versions.json.
 
+  MV-01  A baseline Agent sends an FYI and a new client acknowledges it: the baseline Agent hears it as today
+         (`seen`), and a new Agent on the same identity hears `acknowledged`.
+  MV-02  A baseline client taps Seen (today's checkmark): a new client shows the item Acknowledged and Seen.
+  MV-03  A new client marks an item Seen (viewed): another new client shows it Seen, a baseline client shows
+         nothing new, and neither Agent hears anything before a sentinel message sent afterwards.
+  MV-04  Push: a phone registered at the baseline and one registered at the new version each get their own
+         badge (attention count, and unseen count).
   MV-05  The Server resolves the version a client declares: an unknown later date gets the newest version,
          an unreadable value or a date before the baseline gets the baseline, and every reply says which
          version it applied (header, and `api` on /v2/me).
@@ -14,6 +21,11 @@ contracts/api-versions.json.
          on the same state nothing is sent again, the skipped change included (the cursor moved past it). A real
          Server sends no unknown kind, so a proxy in front of the stack's Server relabels two real changes as an unknown kind
          (feed_proxy.py).
+
+MV-01..MV-04 use the Seen/Acknowledged version (design 5.2), SPLIT below. They apply once the Server under test carries the
+Seen/Acknowledged change (FEATURES); "new" clients are the clients under test declaring SPLIT (the Agent through HARKLIGHT_API_VERSION, the
+person's clients through the header), "baseline" clients the table's baseline Agent and clients declaring
+nothing.
 
 Whether a journey applies is decided from the builds under test, never from the behaviour it checks: each
 journey names the features it needs (FEATURES), and a build carries a feature when its version is at or above
@@ -31,8 +43,16 @@ BASELINE = TABLE["baseline"]
 AREA = "api-version"
 
 MV05 = "MV-05 the Server resolves a declared API version and every reply carries the version applied"
+# The Seen/Acknowledged API version: the date its Server change merges. The e2e owner sets it in the same change
+# that confirms the journeys against that Server; until then a Server carrying the change fails MV-01..04.
+SPLIT = "2026-12-12"
+MV01 = "MV-01 a baseline Agent and a new Agent each hear a new client's Acknowledge in their own version"
+MV02 = "MV-02 a baseline client's Seen tap shows as Acknowledged and Seen on a new client"
+MV03 = "MV-03 a new client's Seen (viewed) reaches another new client and no Agent"
+MV04 = "MV-04 baseline and new push bindings each get their own badge"
 MV06 = "MV-06 the agent CLI skips an unknown live-update kind and keeps listening"
-JOURNEYS = [(MV05, [AREA]), (MV06, [AREA, "feed"])]
+JOURNEYS = [(MV01, [AREA, "feed"]), (MV02, [AREA, "inbox"]), (MV03, [AREA, "inbox", "feed"]), (MV04, [AREA, "push"]),
+            (MV05, [AREA]), (MV06, [AREA, "feed"])]
 
 # What each journey needs from the builds under test. `first_release` is the first published release that
 # carries the feature (set it when that release ships; null until then); `path` (and `contains`) is how its
@@ -40,10 +60,16 @@ JOURNEYS = [(MV05, [AREA]), (MV06, [AREA, "feed"])]
 FEATURES = {
     "server-api-versions": {"part": "server", "repository": "harklight-server", "first_release": "0.2.51",
                             "path": "lib/attention_server/api_versions.ex"},
+    "server-seen-acknowledged": {"part": "server", "repository": "harklight-server", "first_release": None,
+                                 "path": "lib/attention_server/api_versions/seen_acknowledged_split.ex"},
+    "agent-declares-version": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
+                               "path": "src/v2.rs", "contains": "HARKLIGHT_API_VERSION"},
     "agent-skips-unknown-kinds": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
                                   "path": "src/v2/feed.rs", "contains": "skipped unknown live-update kind"},
 }
-NEEDS = {MV05: ["server-api-versions"], MV06: ["agent-skips-unknown-kinds"]}
+NEEDS = {MV01: ["server-seen-acknowledged", "agent-declares-version"], MV02: ["server-seen-acknowledged"],
+         MV03: ["server-seen-acknowledged", "agent-declares-version"], MV04: ["server-seen-acknowledged"],
+         MV05: ["server-api-versions"], MV06: ["agent-skips-unknown-kinds"]}
 
 a = c2.options()
 chosen = [(n, areas) for n, areas in JOURNEYS if any(c2.selected(a.select, x) for x in areas)]
@@ -58,6 +84,9 @@ versions = {"server": t["parts"]["server"].get("version"), "agent": t["parts"]["
 res = c2.Result(a, "mixed-version", versions, {"main": {"version": srv.get("version"), "package_sha256": srv.get("package_sha256"),
                 "source_commit": srv.get("source_commit")}}, [c2.row(n, areas) for n, areas in chosen])
 log = os.path.join(a.out, "mixed-version.log")
+# Seen (viewed) is behind ATTENTION_SERVER_PROGRESS_SEEN, off by default. The mixed-version leg starts its Server
+# with it on, the mixed-version-seen-off leg without it; MV-02..04 expect what each Server serves.
+SEEN_ON = str((srv.get("settings") or {}).get("ATTENTION_SERVER_PROGRESS_SEEN", "")) == "1"
 evidence = os.path.join(a.out, "evidence")
 os.makedirs(evidence, exist_ok=True)
 
@@ -89,20 +118,23 @@ class Client:
         global stack, srv
         stack = json.load(open(stack_file))
         srv = stack["servers"]["main"]
-        person = next(iter(srv["people"].values()))
-        ident = person["identities"][name]
+        ident = identity(name)
         directory = ident["env"]["HARKLIGHT_IDENTITY_DIR"]
         self.name = name
         self.ctx = ssl.create_default_context(cafile=srv["ca_file"])
         self.ctx.load_cert_chain(os.path.join(directory, "identity.pem"), os.path.join(directory, "identity.key"))
         self.host, self.port, self.sni = srv["connect"], int(ident["env"]["HARKLIGHT_DEVICE_PORT"]), srv["name"]
 
-    def request(self, method, path, version=None, body=None, accept="application/json"):
+    def request(self, method, path, version=None, body=None, accept="application/json", key=True):
         """Returns (status, applied version header or None, parsed JSON body or None)."""
         conn = _Connection(self.host, self.port, self.sni, self.ctx)
         headers = {"Accept": accept}
         if version is not None:
             headers[HEADER] = version
+        # Every POST carries an Idempotency-Key except the Seen (viewed) writes, which take none.
+        if method == "POST" and key:
+            import uuid
+            headers["Idempotency-Key"] = str(uuid.uuid4())
         data = None
         if body is not None:
             data = json.dumps(body).encode()
@@ -118,7 +150,8 @@ class Client:
             except ValueError:
                 parsed = None
         conn.close()
-        say(f"{self.name} {method} {path} declared={version!r} -> {r.status} applied={applied!r}")
+        say(f"{self.name} {method} {path} declared={version!r} -> {r.status} applied={applied!r}"
+            + (f" body={json.dumps(parsed)[:500]}" if r.status >= 400 else ""))
         return r.status, applied, parsed
 
 
@@ -181,8 +214,10 @@ def mv05(row):
 
 
 def identity(name):
-    person = next(iter(json.load(open(stack_file))["servers"]["main"]["people"].values()))
-    return person["identities"][name]
+    for person in json.load(open(stack_file))["servers"]["main"]["people"].values():
+        if name in person["identities"]:
+            return person["identities"][name]
+    raise KeyError(f"no identity {name} in stack.json")
 
 
 def cli(name, *args, env_extra=None, timeout=60):
@@ -301,6 +336,254 @@ def mv06(row):
     return checks, None
 
 
+def find(value, key):
+    """The first value under `key` anywhere in a JSON document, or None."""
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        value = list(value.values())
+    if isinstance(value, list):
+        for v in value:
+            got = find(v, key)
+            if got is not None:
+                return got
+    return None
+
+
+class Listen:
+    """`listen --follow --all-sessions` of one Agent binary on an identity, with its own state."""
+
+    def __init__(self, binary, name, label, env_extra=None):
+        state = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", f"mv-listen-{label}")
+        shutil.rmtree(state, ignore_errors=True)
+        os.makedirs(state, mode=0o700)
+        self.label = label
+        env = {**os.environ, **identity(name)["env"], "HARKLIGHT_AGENT_STATE_DIR": state}
+        env.pop("HARKLIGHT_API_VERSION", None)
+        env.update(env_extra or {})
+        self.proc = subprocess.Popen([binary, "listen", "--follow", "--all-sessions"], env=env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+        self.out, self.err = [], []
+        for stream, sink in ((self.proc.stdout, self.out), (self.proc.stderr, self.err)):
+            threading.Thread(target=lambda st=stream, sk=sink: [sk.append(l) for l in st], daemon=True).start()
+
+    def lines(self):
+        result = []
+        for l in list(self.out):
+            try:
+                result.append(json.loads(l))
+            except ValueError:
+                pass
+        return result
+
+    def wait(self, pred, seconds=90):
+        end = time.time() + seconds
+        while time.time() < end:
+            for v in self.lines():
+                try:
+                    if pred(v):
+                        return v
+                except (KeyError, TypeError, AttributeError):
+                    pass
+            if self.proc.poll() is not None:
+                return None
+            time.sleep(0.2)
+        return None
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        say(f"listen {self.label} stdout:\n" + "".join(self.out) + f"listen {self.label} stderr:\n" + "".join(self.err))
+
+
+BASELINE_AGENT = {}
+
+
+def baseline_agent():
+    """The table's baseline Agent release, downloaded and checksummed once."""
+    if "bin" not in BASELINE_AGENT:
+        tag = next(v for v in TABLE["versions"] if v["version"] == BASELINE)["clients"]["agent"]
+        dest = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "mv-baseline-agent")
+        shutil.rmtree(dest, ignore_errors=True)
+        p = subprocess.run([f"{os.environ['HARKLIGHT_E2E_LIB']}/fetch.sh", "agent", tag, dest], capture_output=True, text=True)
+        say(f"fetch baseline agent {tag}: {p.returncode} {p.stderr[-1000:]}")
+        archive = json.loads(p.stdout)["file"]
+        subprocess.run(["tar", "-xzf", archive, "-C", dest], check=True)
+        BASELINE_AGENT["bin"] = subprocess.run(["find", dest, "-type", "f", "-name", "harklight-agent"],
+                                               capture_output=True, text=True).stdout.split()[0]
+        BASELINE_AGENT["tag"] = tag
+    return BASELINE_AGENT["bin"]
+
+
+def send_fyi(name, title, binary=None, kind="fyi", extra=()):
+    ident = identity(name)
+    env = {**os.environ, **ident["env"]}
+    env.pop("HARKLIGHT_API_VERSION", None)
+    p = subprocess.run([binary or ident["agent"], "send", "--session", "new", "--sender-id", "app:e2e/mixed-version",
+                        "--type", kind, "--title", title, *extra], env=env, capture_output=True, text=True, timeout=60)
+    say(f"{name} send {title!r} -> {p.returncode}\n{p.stdout[-2000:]}{p.stderr[-2000:]}")
+    return json.loads(p.stdout)["item_id"]
+
+
+def journey(fn):
+    """Runs a Seen/Acknowledged journey with a check list. It runs only when the builds carry the change (NEEDS)."""
+    def wrapped(row):
+        if not SPLIT:
+            return [{"pass": False, "detail": "the Server under test carries the Seen/Acknowledged change, but SPLIT "
+                     "(its API version) is not set in suites/mixed-version/run"}], None
+        checks = []
+        fn(lambda ok, detail: checks.append({"pass": bool(ok), "detail": detail}))
+        return checks, None
+    return wrapped
+
+
+def item_of(client, item_id, version):
+    st, h, body = client.request("GET", f"/v2/items/{item_id}", version=version)
+    return st, (body or {}).get("item") or body or {}
+
+
+@journey
+def mv01(check):
+    phone = Client("mv-phone")
+    old = Listen(baseline_agent(), "mv-bot", "mv01-baseline")
+    new = Listen(os.environ["HARKLIGHT_E2E_AGENT"], "mv-bot", "mv01-new", {"HARKLIGHT_API_VERSION": SPLIT})
+    try:
+        for l in (old, new):
+            check(l.wait(lambda v: v["kind"] == "caught_up"), f"{l.label} listen caught up")
+        item_id = send_fyi("mv-bot", f"MV-01 {time.time_ns()}", binary=baseline_agent())
+        st, item = item_of(phone, item_id, SPLIT)
+        st2, _, _ = phone.request("POST", f"/v2/items/{item_id}/answer", version=SPLIT,
+                                  body={"request_revision": item.get("request_revision"), "choice": "seen"})
+        check(st2 == 200, f"a new client acknowledges the FYI with its Seen action: {st2}")
+        terminal = lambda v: v["kind"] == "message" and v["data"]["item_id"] == item_id and v["data"].get("terminal")
+        outcome = lambda v: ((v or {}).get("data", {}).get("terminal") or {}).get("outcome", {}).get("kind")
+        got_old, got_new = old.wait(terminal), new.wait(terminal)
+        check(outcome(got_old) == "seen", f"the baseline Agent {BASELINE_AGENT.get('tag')} hears outcome kind seen, as today: {got_old}")
+        check(got_old and "acknowledged" not in json.dumps(got_old), "the baseline Agent hears no `acknowledged`")
+        check(outcome(got_new) == "acknowledged", f"the new Agent hears outcome kind acknowledged: {got_new}")
+        bot = Client("mv-bot")
+        _, _, old_read = bot.request("GET", f"/v2/agent/messages/{item_id}")
+        _, _, new_read = bot.request("GET", f"/v2/agent/messages/{item_id}", version=SPLIT)
+        # The answered form closes the message; the read names the outcome and carries the checkmark member under
+        # its version's name (`seen` before the split, `acknowledged` after), never both.
+        om, nm = (old_read or {}).get("message") or {}, (new_read or {}).get("message") or {}
+        check(outcome({"data": om}) == "seen" and "seen" in om and "acknowledged" not in om,
+              f"a baseline read of the sent message: outcome {outcome({'data': om})!r}, members seen={'seen' in om}, acknowledged={'acknowledged' in om}")
+        check(outcome({"data": nm}) == "acknowledged" and "acknowledged" in nm and "seen" not in nm,
+              f"a new read: outcome {outcome({'data': nm})!r}, members acknowledged={'acknowledged' in nm}, seen={'seen' in nm} (agents never hear Seen)")
+    finally:
+        old.stop()
+        new.stop()
+
+
+@journey
+def mv02(check):
+    phone, tablet = Client("mv-phone"), Client("mv-tablet")
+    item_id = send_fyi("mv-bot", f"MV-02 {time.time_ns()}")
+    st, _, _ = phone.request("POST", f"/v2/items/{item_id}/seen", body={})
+    check(st == 200, f"a baseline client taps Seen (POST /v2/items/{{id}}/seen, no version): {st}")
+    _, new_item = item_of(tablet, item_id, SPLIT)
+    if SEEN_ON:
+        check(new_item.get("acknowledged") is True and new_item.get("seen") is True,
+              f"a new client shows it Acknowledged and Seen: acknowledged {new_item.get('acknowledged')!r}, seen {new_item.get('seen')!r}")
+    else:
+        check(new_item.get("acknowledged") is True and "seen" not in new_item,
+              f"Seen off: a new client shows it Acknowledged, with no seen member: acknowledged {new_item.get('acknowledged')!r}, seen {new_item.get('seen')!r}")
+    _, old_item = item_of(tablet, item_id, None)
+    check(old_item.get("seen") is True and "acknowledged" not in old_item,
+          f"a baseline read still says seen: true and has no acknowledged: {old_item.get('seen')!r}")
+
+
+@journey
+def mv03(check):
+    phone, tablet = Client("mv-phone"), Client("mv-tablet")
+    old = Listen(baseline_agent(), "mv-bot", "mv03-baseline")
+    new = Listen(os.environ["HARKLIGHT_E2E_AGENT"], "mv-bot", "mv03-new", {"HARKLIGHT_API_VERSION": SPLIT})
+    try:
+        for l in (old, new):
+            check(l.wait(lambda v: v["kind"] == "caught_up"), f"{l.label} listen caught up")
+        item_id = send_fyi("mv-bot", f"MV-03 {time.time_ns()}")
+        for l in (old, new):
+            check(l.wait(lambda v: v["kind"] == "message" and v["data"]["item_id"] == item_id), f"{l.label} heard the FYI")
+        before = {l.label: len(l.lines()) for l in (old, new)}
+        _, item = item_of(tablet, item_id, SPLIT)
+        st, _, _ = tablet.request("POST", f"/v2/items/{item_id}/seen", version=SPLIT, key=False,
+                                  body={"request_revision": item.get("request_revision")})
+        if SEEN_ON:
+            check(st == 200, f"a new client marks the item Seen (viewed): {st}")
+            _, seen_item = item_of(phone, item_id, SPLIT)
+            check(seen_item.get("seen") is True and seen_item.get("acknowledged") is not True,
+                  f"another new client shows it Seen and not Acknowledged: {seen_item.get('seen')!r}/{seen_item.get('acknowledged')!r}")
+            _, _, changes = phone.request("GET", "/v2/changes?after=0", version=SPLIT)
+            rows = [c for c in (changes or {}).get("changes", []) if find(c, "item_id") == item_id]
+            check(rows and find(rows[-1], "seen") is True, "the new client's feed carries the item as Seen")
+        else:
+            check(st == 404, f"Seen off: the Seen (viewed) write is not there for a new client (404): {st}")
+            _, other = item_of(phone, item_id, SPLIT)
+            check("seen" not in other and other.get("acknowledged") is not True,
+                  f"Seen off: another new client shows no seen member and not Acknowledged: {other.get('seen')!r}/{other.get('acknowledged')!r}")
+        _, old_item = item_of(phone, item_id, None)
+        check(old_item.get("seen") is not True and "viewed" not in old_item,
+              f"a baseline read shows it not acknowledged and nothing of viewing: seen {old_item.get('seen')!r}")
+        # Agents read nothing of viewing either: the sent message, read at each version, is as it was.
+        bot = Client("mv-bot")
+        _, _, r_old = bot.request("GET", f"/v2/agent/messages/{item_id}")
+        _, _, r_new = bot.request("GET", f"/v2/agent/messages/{item_id}", version=SPLIT)
+        om, nm = (r_old or {}).get("message") or {}, (r_new or {}).get("message") or {}
+        check(om and om.get("seen") is not True and not om.get("terminal"),
+              f"a baseline Agent read after the view: seen {om.get('seen')!r}, terminal {om.get('terminal')!r}")
+        check(nm and "seen" not in nm and nm.get("acknowledged") is not True and not nm.get("terminal"),
+              f"a new Agent read after the view: seen member {'seen' in nm}, acknowledged {nm.get('acknowledged')!r}, terminal {nm.get('terminal')!r}")
+        sentinel = send_fyi("mv-bot", f"MV-03 sentinel {time.time_ns()}")
+        for l in (old, new):
+            check(l.wait(lambda v: v["kind"] == "message" and v["data"]["item_id"] == sentinel), f"{l.label} heard the sentinel")
+            between = l.lines()[before[l.label]:]
+            stop = next(i for i, v in enumerate(between) if v.get("data", {}).get("item_id") == sentinel) if any(
+                v.get("data", {}).get("item_id") == sentinel for v in between) else len(between)
+            noise = [v for v in between[:stop] if item_id in json.dumps(v)]
+            check(not noise, f"{l.label} heard nothing about the viewed item before the sentinel: {noise}")
+    finally:
+        old.stop()
+        new.stop()
+
+
+@journey
+def mv04(check):
+    # A person of its own, so the counts are this journey's alone. A newly registered binding is pushed its badge
+    # at once (the stack's push sink records the relay request with the token and badge).
+    old_phone, new_phone = Client("mv-push-old"), Client("mv-push-new")
+    tokens = {"old": f"{0xb0:064x}", "new": f"{0xb1:064x}"}
+    a = send_fyi("mv-push-bot", f"MV-04 a {time.time_ns()}", kind="request", extra=("--choice", "Proceed"))
+    b = send_fyi("mv-push-bot", f"MV-04 b {time.time_ns()}", kind="request", extra=("--choice", "Proceed"))
+    _, item = item_of(new_phone, a, SPLIT)
+    st, _, _ = new_phone.request("POST", f"/v2/items/{a}/seen", version=SPLIT, key=False,
+                                 body={"request_revision": item.get("request_revision")})
+    check(st == (200 if SEEN_ON else 404), f"the new client views one of the two open requests ({'200' if SEEN_ON else 'Seen off: 404'}): {st}")
+    st1, _, _ = old_phone.request("PUT", "/v2/devices/me/push", body={"token": tokens["old"], "environment": "sandbox", "revision": 1})
+    st2, _, _ = new_phone.request("PUT", "/v2/devices/me/push", version=SPLIT,
+                                  body={"token": tokens["new"], "environment": "sandbox", "revision": 1})
+    check(st1 == 200 and st2 == 200, f"both phones register for push (baseline {st1}, new {st2})")
+    captures = json.load(open(stack_file))["servers"]["main"]["push_sink"]["captures"]
+
+    def first_badge(token):
+        end = time.time() + 120
+        while time.time() < end:
+            if os.path.exists(captures):
+                for line in open(captures):
+                    body = json.loads(line).get("body")
+                    if isinstance(body, dict) and body.get("token") == token and "badge" in body:
+                        return body["badge"]
+            time.sleep(1)
+        return None
+    old_badge, new_badge = first_badge(tokens["old"]), first_badge(tokens["new"])
+    check(old_badge == 2, f"the baseline binding's badge counts both open requests, as today: {old_badge}")
+    check(new_badge == (1 if SEEN_ON else 2),
+          f"the new binding's badge counts the unseen ({'one' if SEEN_ON else 'both: Seen off, nothing was viewed'}): {new_badge}")
+
+
 def _numbers(version):
     try:
         return tuple(int(x) for x in str(version).lstrip("v").split("+")[0].split("."))
@@ -358,19 +641,27 @@ def run_row(row, fn):
     return None
 
 
-# One device and one agent of the stack's first person.
+# Two devices and two agents of the stack's first person, and a person of MV-04's own (enrolled first: adding a
+# person restarts the Server).
 agent = os.environ["HARKLIGHT_E2E_AGENT"]
-for kind, name in (("device", "mv-phone"), ("agent", "mv-bot"), ("agent", "mv-bot2")):
-    if stack_tool("enroll", kind, name, "--agent", agent):
+enrolments = [("device", "mv-phone", ()), ("device", "mv-tablet", ()), ("agent", "mv-bot", ()), ("agent", "mv-bot2", ())]
+if any(n == MV04 for n, _ in chosen) and not carries("server-seen-acknowledged"):
+    if stack_tool("enroll", "person", "mvpush"):
+        say("could not add the person mvpush")
+    enrolments += [(k, n, ("--person", "mvpush")) for k, n in (("device", "mv-push-old"), ("device", "mv-push-new"), ("agent", "mv-push-bot"))]
+for kind, name, extra in enrolments:
+    if stack_tool("enroll", kind, name, "--agent", agent, *extra):
         for r in res.doc["operations"]:
             r["detail"] = f"could not enrol the {kind} {name} (see mixed-version.log)"
         sys.exit(res.finish())
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-FUNCS = {MV05: mv05, MV06: mv06}
+FUNCS = {MV01: mv01, MV02: mv02, MV03: mv03, MV04: mv04, MV05: mv05, MV06: mv06}
 skipped = []
 for r in res.doc["operations"]:
     reason = next((why for why in (carries(f) for f in NEEDS.get(r["name"], [])) if why), None)
+    if not reason and not SEEN_ON and r["name"] in (MV05, MV06):
+        reason = "it does not depend on Seen (viewed); the mixed-version leg runs it"
     if reason:
         skipped.append((r["name"], reason))
         continue

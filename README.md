@@ -98,7 +98,8 @@ What a run does:
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
    | `guidance` | The Server's guidance check: fails when agent-facing Server code changed and its guidance did not ([adapter](suites/guidance/run)) | harklight-server `e2e/guidance-check` |
-   | `mixed-version` | Clients of different API versions on one stack and one account (MV journeys, [suite](suites/mixed-version/run)) | this repository |
+   | `mixed-version` | Clients of different API versions on one stack and one account, with Seen (viewed) switched on (MV journeys, [suite](suites/mixed-version/run)) | this repository |
+   | `mixed-version-seen-off` | The same journeys on a Server with its default settings, Seen off (MV-01..MV-04) | this repository |
 
    The Mac legs, one after another in a single job on one standard `xcode-27` runner, so a run takes one
    of the organisation's few concurrent macOS runners (a failing leg reports and the next one runs):
