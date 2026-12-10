@@ -464,10 +464,13 @@ def mv01(check):
         bot = Client("mv-bot")
         _, _, old_read = bot.request("GET", f"/v2/agent/messages/{item_id}")
         _, _, new_read = bot.request("GET", f"/v2/agent/messages/{item_id}", version=SPLIT)
-        check(find(old_read, "seen") is True and find(old_read, "acknowledged") is None,
-              "a baseline read of the sent message says seen: true and nothing of acknowledged")
-        check(find(new_read, "acknowledged") is True and find(new_read, "seen") is None,
-              "a new read says acknowledged: true and nothing of seen (agents never hear Seen)")
+        # The answered form closes the message; the read names the outcome and carries the checkmark member under
+        # its version's name (`seen` before the split, `acknowledged` after), never both.
+        om, nm = (old_read or {}).get("message") or {}, (new_read or {}).get("message") or {}
+        check(outcome({"data": om}) == "seen" and "seen" in om and "acknowledged" not in om,
+              f"a baseline read of the sent message: outcome {outcome({'data': om})!r}, members seen={'seen' in om}, acknowledged={'acknowledged' in om}")
+        check(outcome({"data": nm}) == "acknowledged" and "acknowledged" in nm and "seen" not in nm,
+              f"a new read: outcome {outcome({'data': nm})!r}, members acknowledged={'acknowledged' in nm}, seen={'seen' in nm} (agents never hear Seen)")
     finally:
         old.stop()
         new.stop()
