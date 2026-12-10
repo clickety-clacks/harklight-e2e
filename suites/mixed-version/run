@@ -84,8 +84,8 @@ versions = {"server": t["parts"]["server"].get("version"), "agent": t["parts"]["
 res = c2.Result(a, "mixed-version", versions, {"main": {"version": srv.get("version"), "package_sha256": srv.get("package_sha256"),
                 "source_commit": srv.get("source_commit")}}, [c2.row(n, areas) for n, areas in chosen])
 log = os.path.join(a.out, "mixed-version.log")
-# Seen (viewed) is behind ATTENTION_SERVER_PROGRESS_SEEN, off by default. The mixed-version leg starts its Server
-# with it on, the mixed-version-seen-off leg without it; MV-02..04 expect what each Server serves.
+# The two legs set ATTENTION_SERVER_PROGRESS_SEEN explicitly so MV-02..04
+# exercise both settings independently of the Server's default.
 SEEN_ON = str((srv.get("settings") or {}).get("ATTENTION_SERVER_PROGRESS_SEEN", "")) == "1"
 evidence = os.path.join(a.out, "evidence")
 os.makedirs(evidence, exist_ok=True)
