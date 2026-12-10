@@ -84,6 +84,9 @@ versions = {"server": t["parts"]["server"].get("version"), "agent": t["parts"]["
 res = c2.Result(a, "mixed-version", versions, {"main": {"version": srv.get("version"), "package_sha256": srv.get("package_sha256"),
                 "source_commit": srv.get("source_commit")}}, [c2.row(n, areas) for n, areas in chosen])
 log = os.path.join(a.out, "mixed-version.log")
+# Seen (viewed) is behind ATTENTION_SERVER_PROGRESS_SEEN, off by default. The mixed-version leg starts its Server
+# with it on, the mixed-version-seen-off leg without it; MV-02..04 expect what each Server serves.
+SEEN_ON = str((srv.get("settings") or {}).get("ATTENTION_SERVER_PROGRESS_SEEN", "")) == "1"
 evidence = os.path.join(a.out, "evidence")
 os.makedirs(evidence, exist_ok=True)
 
@@ -483,8 +486,12 @@ def mv02(check):
     st, _, _ = phone.request("POST", f"/v2/items/{item_id}/seen", body={})
     check(st == 200, f"a baseline client taps Seen (POST /v2/items/{{id}}/seen, no version): {st}")
     _, new_item = item_of(tablet, item_id, SPLIT)
-    check(new_item.get("acknowledged") is True and new_item.get("seen") is True,
-          f"a new client shows it Acknowledged and Seen: acknowledged {new_item.get('acknowledged')!r}, seen {new_item.get('seen')!r}")
+    if SEEN_ON:
+        check(new_item.get("acknowledged") is True and new_item.get("seen") is True,
+              f"a new client shows it Acknowledged and Seen: acknowledged {new_item.get('acknowledged')!r}, seen {new_item.get('seen')!r}")
+    else:
+        check(new_item.get("acknowledged") is True and "seen" not in new_item,
+              f"Seen off: a new client shows it Acknowledged, with no seen member: acknowledged {new_item.get('acknowledged')!r}, seen {new_item.get('seen')!r}")
     _, old_item = item_of(tablet, item_id, None)
     check(old_item.get("seen") is True and "acknowledged" not in old_item,
           f"a baseline read still says seen: true and has no acknowledged: {old_item.get('seen')!r}")
@@ -505,13 +512,19 @@ def mv03(check):
         _, item = item_of(tablet, item_id, SPLIT)
         st, _, _ = tablet.request("POST", f"/v2/items/{item_id}/seen", version=SPLIT, key=False,
                                   body={"request_revision": item.get("request_revision")})
-        check(st == 200, f"a new client marks the item Seen (viewed): {st}")
-        _, seen_item = item_of(phone, item_id, SPLIT)
-        check(seen_item.get("seen") is True and seen_item.get("acknowledged") is not True,
-              f"another new client shows it Seen and not Acknowledged: {seen_item.get('seen')!r}/{seen_item.get('acknowledged')!r}")
-        _, _, changes = phone.request("GET", "/v2/changes?after=0", version=SPLIT)
-        rows = [c for c in (changes or {}).get("changes", []) if find(c, "item_id") == item_id]
-        check(rows and find(rows[-1], "seen") is True, "the new client's feed carries the item as Seen")
+        if SEEN_ON:
+            check(st == 200, f"a new client marks the item Seen (viewed): {st}")
+            _, seen_item = item_of(phone, item_id, SPLIT)
+            check(seen_item.get("seen") is True and seen_item.get("acknowledged") is not True,
+                  f"another new client shows it Seen and not Acknowledged: {seen_item.get('seen')!r}/{seen_item.get('acknowledged')!r}")
+            _, _, changes = phone.request("GET", "/v2/changes?after=0", version=SPLIT)
+            rows = [c for c in (changes or {}).get("changes", []) if find(c, "item_id") == item_id]
+            check(rows and find(rows[-1], "seen") is True, "the new client's feed carries the item as Seen")
+        else:
+            check(st == 404, f"Seen off: the Seen (viewed) write is not there for a new client (404): {st}")
+            _, other = item_of(phone, item_id, SPLIT)
+            check("seen" not in other and other.get("acknowledged") is not True,
+                  f"Seen off: another new client shows no seen member and not Acknowledged: {other.get('seen')!r}/{other.get('acknowledged')!r}")
         _, old_item = item_of(phone, item_id, None)
         check(old_item.get("seen") is not True and "viewed" not in old_item,
               f"a baseline read shows it not acknowledged and nothing of viewing: seen {old_item.get('seen')!r}")
@@ -548,7 +561,7 @@ def mv04(check):
     _, item = item_of(new_phone, a, SPLIT)
     st, _, _ = new_phone.request("POST", f"/v2/items/{a}/seen", version=SPLIT, key=False,
                                  body={"request_revision": item.get("request_revision")})
-    check(st == 200, f"the new client views one of the two open requests: {st}")
+    check(st == (200 if SEEN_ON else 404), f"the new client views one of the two open requests ({'200' if SEEN_ON else 'Seen off: 404'}): {st}")
     st1, _, _ = old_phone.request("PUT", "/v2/devices/me/push", body={"token": tokens["old"], "environment": "sandbox", "revision": 1})
     st2, _, _ = new_phone.request("PUT", "/v2/devices/me/push", version=SPLIT,
                                   body={"token": tokens["new"], "environment": "sandbox", "revision": 1})
@@ -567,7 +580,8 @@ def mv04(check):
         return None
     old_badge, new_badge = first_badge(tokens["old"]), first_badge(tokens["new"])
     check(old_badge == 2, f"the baseline binding's badge counts both open requests, as today: {old_badge}")
-    check(new_badge == 1, f"the new binding's badge counts the unseen one: {new_badge}")
+    check(new_badge == (1 if SEEN_ON else 2),
+          f"the new binding's badge counts the unseen ({'one' if SEEN_ON else 'both: Seen off, nothing was viewed'}): {new_badge}")
 
 
 def _numbers(version):
@@ -646,6 +660,8 @@ FUNCS = {MV01: mv01, MV02: mv02, MV03: mv03, MV04: mv04, MV05: mv05, MV06: mv06}
 skipped = []
 for r in res.doc["operations"]:
     reason = next((why for why in (carries(f) for f in NEEDS.get(r["name"], [])) if why), None)
+    if not reason and not SEEN_ON and r["name"] in (MV05, MV06):
+        reason = "it does not depend on Seen (viewed); the mixed-version leg runs it"
     if reason:
         skipped.append((r["name"], reason))
         continue
