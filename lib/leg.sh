@@ -108,6 +108,21 @@ tar -xzf "$agent_pkg" -C "$work/agent" || { fail "could not unpack Agent ${agent
 agent_bin=$(find "$work/agent" -type f -name harklight-agent -perm -100 | head -1)
 [[ -n $agent_bin ]] || { fail "no harklight-agent binary in the Agent ${agent_tag:-$agent_commit} package"; exit; }
 
+# The Agent suite upgrades from the newest release below the Agent under test.
+# Leave the fixture absent if it cannot be fetched, as with the previous Server.
+previous_agent_bin=""
+if [[ $(L suite) == agent ]]; then
+  stage="fetch previous agent"
+  agent_ref=${agent_tag:-v$(q 't.parts.agent.version')}
+  if previous_agent_json=$("$here/fetch.sh" agent "below:$agent_ref" "$work/previous-agent" "$platform" 2>>"$log"); then
+    previous_agent_pkg=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).file)' "$previous_agent_json")
+    if tar -xzf "$previous_agent_pkg" -C "$work/previous-agent" >>"$log" 2>&1; then
+      previous_agent_bin=$(find "$work/previous-agent" -type f -name harklight-agent -perm -100 | head -1)
+    fi
+  fi
+  [[ -n $previous_agent_bin ]] || echo "LEG NOTE could not load the Agent release below $agent_ref" >>"$log"
+fi
+
 # Version cell C for an Agent: the Agent release below the candidate, as the compatibility harness's baseline.
 baseline_bin=""
 baseline_tag=$(L 'baseline_agent?.tag')
@@ -216,7 +231,8 @@ elif [[ ! -x $suite/$entry && -z $adapter ]]; then
 else
   ( cd "$suite" && HARKLIGHT_E2E_SUITE=$(L suite) HARKLIGHT_E2E_STACK_TOOL=${fixture:-} HARKLIGHT_E2E_AGENT=$agent_bin \
       HARKLIGHT_E2E_SERVER_PACKAGE=$under_test_pkg HARKLIGHT_E2E_PREVIOUS_SERVER_PACKAGE=$previous_pkg \
-      HARKLIGHT_E2E_AGENT_PACKAGE=$agent_pkg HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
+      HARKLIGHT_E2E_AGENT_PACKAGE=$agent_pkg HARKLIGHT_E2E_PREVIOUS_AGENT=$previous_agent_bin \
+      HARKLIGHT_E2E_WEB_VERSION=$(q 't.parts.web.commit') \
       HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here HARKLIGHT_E2E_LEG=$leg HARKLIGHT_E2E_CELL=$(L cell) \
       HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE=$upgrade_server_pkg HARKLIGHT_E2E_UPGRADE_WEB_DIST=${upgrade_web_dist:-} HARKLIGHT_E2E_WEB_DIST=${web_dist:-} \
       HARKLIGHT_E2E_PREVIOUS_APP_COMMIT=$(L 'previous_app?.commit') HARKLIGHT_E2E_BASELINE_AGENT=$baseline_bin \
