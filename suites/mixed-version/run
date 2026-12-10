@@ -122,12 +122,16 @@ class Client:
         self.ctx.load_cert_chain(os.path.join(directory, "identity.pem"), os.path.join(directory, "identity.key"))
         self.host, self.port, self.sni = srv["connect"], int(ident["env"]["HARKLIGHT_DEVICE_PORT"]), srv["name"]
 
-    def request(self, method, path, version=None, body=None, accept="application/json"):
+    def request(self, method, path, version=None, body=None, accept="application/json", key=True):
         """Returns (status, applied version header or None, parsed JSON body or None)."""
         conn = _Connection(self.host, self.port, self.sni, self.ctx)
         headers = {"Accept": accept}
         if version is not None:
             headers[HEADER] = version
+        # Every POST carries an Idempotency-Key except the Seen (viewed) writes, which take none.
+        if method == "POST" and key:
+            import uuid
+            headers["Idempotency-Key"] = str(uuid.uuid4())
         data = None
         if body is not None:
             data = json.dumps(body).encode()
@@ -143,7 +147,8 @@ class Client:
             except ValueError:
                 parsed = None
         conn.close()
-        say(f"{self.name} {method} {path} declared={version!r} -> {r.status} applied={applied!r}")
+        say(f"{self.name} {method} {path} declared={version!r} -> {r.status} applied={applied!r}"
+            + (f" body={json.dumps(parsed)[:500]}" if r.status >= 400 else ""))
         return r.status, applied, parsed
 
 
@@ -495,7 +500,7 @@ def mv03(check):
             check(l.wait(lambda v: v["kind"] == "message" and v["data"]["item_id"] == item_id), f"{l.label} heard the FYI")
         before = {l.label: len(l.lines()) for l in (old, new)}
         _, item = item_of(tablet, item_id, SPLIT)
-        st, _, _ = tablet.request("POST", f"/v2/items/{item_id}/seen", version=SPLIT,
+        st, _, _ = tablet.request("POST", f"/v2/items/{item_id}/seen", version=SPLIT, key=False,
                                   body={"request_revision": item.get("request_revision")})
         check(st == 200, f"a new client marks the item Seen (viewed): {st}")
         _, seen_item = item_of(phone, item_id, SPLIT)
@@ -529,7 +534,8 @@ def mv04(check):
     a = send_fyi("mv-push-bot", f"MV-04 a {time.time_ns()}", kind="request", extra=("--choice", "Proceed"))
     b = send_fyi("mv-push-bot", f"MV-04 b {time.time_ns()}", kind="request", extra=("--choice", "Proceed"))
     _, item = item_of(new_phone, a, SPLIT)
-    st, _, _ = new_phone.request("POST", f"/v2/items/{a}/seen", version=SPLIT, body={"request_revision": item.get("request_revision")})
+    st, _, _ = new_phone.request("POST", f"/v2/items/{a}/seen", version=SPLIT, key=False,
+                                 body={"request_revision": item.get("request_revision")})
     check(st == 200, f"the new client views one of the two open requests: {st}")
     st1, _, _ = old_phone.request("PUT", "/v2/devices/me/push", body={"token": tokens["old"], "environment": "sandbox", "revision": 1})
     st2, _, _ = new_phone.request("PUT", "/v2/devices/me/push", version=SPLIT,
