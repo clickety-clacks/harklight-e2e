@@ -9,7 +9,7 @@
 #       Prints {"public_run": ID, "hosted_run": ID|null, "hosted_server": TAG|null}.
 #   lib/full-run.sh merge <public run id> <hosted run id|-> <out dir>
 #       Downloads both runs' results and writes <out>/e2e-report.json and <out>/summary.md, with Hosted's
-#       rows as leg `hosted` and the Web journeys it ran on the Hosted stack as leg `hosted-web`.
+#       rows as `hosted`, `hosted-web`, and separate report-only iPhone and iPad legs.
 #       Exits 0 when the merged run passed, 1 otherwise.
 #
 # Nothing waits here for a run to finish: start, then merge once both runs have completed.
@@ -99,20 +99,28 @@ merge() {
     hosted_status=$(gh run view "$hosted_run" -R "$HOSTED" --json conclusion --jq .conclusion)
     gh run download "$hosted_run" -R "$HOSTED" -n hosted-e2e-result -D "$work/hosted" || hosted_status="no hosted-e2e-result artifact ($hosted_status)"
   fi
-  # Hosted's results as two more legs of the public run's tuple.
+  # Add Hosted evidence to the public tuple before the existing report merge.
   HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status node -e '
-    const fs = require("fs"), path = require("path"), e = process.env, [work] = process.argv.slice(1);
+    const fs = require("fs"), e = process.env, [work] = process.argv.slice(1);
     const tuple = JSON.parse(fs.readFileSync(`${work}/tuple/tuple.json`));
     const hostedSelected = tuple.suite_select === "all" || tuple.suite_select.split(",").some(a => a.trim().startsWith("hosted-"));
     if (e.HOSTED_RUN === "-" && !hostedSelected) { fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple)); process.exit(0); }
     const url = e.HOSTED_RUN === "-" ? null : `https://github.com/clickety-clacks/harklight-hosted/actions/runs/${e.HOSTED_RUN}`;
     const legs = [
-      { leg: "hosted", suite: "hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
-      { leg: "hosted-web", suite: "web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
+      { leg: "hosted", suite: "hosted", repository: "harklight-hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
+      { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
+    const iosSelected = tuple.suite_select === "all" ||
+      ((hostedSelected || url) && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
+    for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
+      const file = `${suite}/result.json`;
+      if (iosSelected || fs.existsSync(`${work}/hosted/${file}`)) {
+        legs.push({ leg: suite, suite, repository: "harklight-app", file, exercises: [], report_only: true });
+      }
+    }
     for (const l of legs) {
-      tuple.legs.push({ leg: l.leg, suite: l.suite, repository: l.leg === "hosted" ? "harklight-hosted" : "harklight-web",
-        runs_on: "harklight-hosted runner", cell: "A", exercises: l.exercises, note: url ? `from ${url}` : null });
+      let note = url ? `from ${url}` : null;
+      const runs_on = l.report_only ? "Hosted macOS runner" : "harklight-hosted runner";
       const dir = `${work}/legs/${l.leg}`, src = `${work}/hosted/${l.file}`;
       fs.mkdirSync(`${dir}/result`, { recursive: true });
       let status = "error", result = null, suiteCommit = null;
@@ -124,18 +132,44 @@ merge() {
         status = "absent"; detail = "the Hosted run had no Web journeys for the Web under test";
       }
       if (fs.existsSync(src)) {
-        fs.copyFileSync(src, `${dir}/result/result.json`);
-        result = "result/result.json";
         try {
           const r = JSON.parse(fs.readFileSync(src));
+          if (l.report_only && (r.schema !== 1 || r.suite !== l.suite || !Array.isArray(r.operations) || typeof r.passed !== "boolean")) {
+            throw new Error("unexpected suite or result format");
+          }
+          fs.copyFileSync(src, `${dir}/result/result.json`);
+          result = "result/result.json";
           status = r.passed === true ? "passed" : "failed";
           detail = status === "failed" ? "see result/result.json" : "";
           suiteCommit = r.suite_commit ?? null;
+          if (l.report_only) {
+            const server = r.servers?.main;
+            // Hosted resolves its fixture independently. Credit the tuple App only for an exact build match.
+            if (r.versions?.app && r.versions.app === tuple.parts.app?.commit) l.exercises.push("app");
+            note = [
+              note,
+              `App ${r.versions?.app || "revision unavailable"}`,
+              `Hosted ${r.versions?.hosted || "fixture revision unavailable"}`,
+              `Server ${r.versions?.server || server?.version || "version unavailable"}`,
+              server?.source_commit && `commit ${server.source_commit}`,
+              server?.package_sha256 && `package SHA-256 ${server.package_sha256}`,
+            ].filter(Boolean).join(" · ");
+            const expected = [
+              ["IOS-01(a)", "IOS-01 (a) a signed-in phone reopens its account after an unreadable store"],
+              ["IOS-07", "IOS-07 sign out of a code-signed-in account"],
+            ];
+            const missing = expected.filter(([, name]) => !r.operations.some(op => op?.name === name)).map(([id]) => id);
+            if (iosSelected && missing.length) {
+              status = "error";
+              detail = `missing journey evidence: ${missing.join(", ")}`;
+            }
+          }
         } catch { status = "error"; detail = `${l.file} could not be read`; }
       }
-      const repository = l.leg === "hosted" ? "harklight-hosted" : "harklight-web";
-      fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({ schema: 1, leg: l.leg, suite: l.suite, repository,
-        runs_on: "harklight-hosted runner", suite_commit: suiteCommit, status, detail, note: url ? `from ${url}` : null, result }, null, 2));
+      tuple.legs.push({ leg: l.leg, suite: l.suite, repository: l.repository, runs_on, cell: "A",
+        exercises: l.exercises, report_only: l.report_only, note });
+      fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({ schema: 1, leg: l.leg, suite: l.suite, repository: l.repository,
+        runs_on, suite_commit: suiteCommit, status, detail, note, result }, null, 2));
     }
     fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple));' "$work"
   # The public legs arrive as legs/leg-<name>/; the report finds each by its leg.json.
