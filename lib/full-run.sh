@@ -98,9 +98,6 @@ merge() {
   if [[ $hosted_run != - ]]; then
     hosted_status=$(gh run view "$hosted_run" -R "$HOSTED" --json conclusion --jq .conclusion)
     gh run download "$hosted_run" -R "$HOSTED" -n hosted-e2e-result -D "$work/hosted" || hosted_status="no hosted-e2e-result artifact ($hosted_status)"
-    for suite in hosted-ios-iphone hosted-ios-ipad; do
-      gh run download "$hosted_run" -R "$HOSTED" -n "$suite" -D "$work/hosted/$suite" || true
-    done
   fi
   # Add Hosted evidence to the public tuple before the existing report merge.
   HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status node -e '
@@ -113,9 +110,11 @@ merge() {
       { leg: "hosted", suite: "hosted", repository: "harklight-hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
       { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
+    const iosSelected = tuple.suite_select === "all" ||
+      (url && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
     for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
       const file = `${suite}/result.json`;
-      if (tuple.suite_select === "all" || fs.existsSync(`${work}/hosted/${file}`)) {
+      if (iosSelected || fs.existsSync(`${work}/hosted/${file}`)) {
         legs.push({ leg: suite, suite, repository: "harklight-app", file, exercises: ["app", "hosted"], report_only: true });
       }
     }
@@ -157,7 +156,7 @@ merge() {
             ].filter(Boolean).join(" · ");
             const missing = ["IOS-01 (a)", "IOS-07"].filter(id =>
               !r.operations.some(op => op?.name?.startsWith(`${id} `)));
-            if (tuple.suite_select === "all" && missing.length) {
+            if (iosSelected && missing.length) {
               status = "error";
               detail = `missing journey evidence: ${missing.join(", ")}`;
             }
