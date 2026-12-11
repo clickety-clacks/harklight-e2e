@@ -115,14 +115,12 @@ merge() {
     for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
       const file = `${suite}/result.json`;
       if (iosSelected || fs.existsSync(`${work}/hosted/${file}`)) {
-        legs.push({ leg: suite, suite, repository: "harklight-app", file, exercises: ["app", "hosted"], report_only: true });
+        legs.push({ leg: suite, suite, repository: "harklight-app", file, exercises: [], report_only: true });
       }
     }
     for (const l of legs) {
       let note = url ? `from ${url}` : null;
       const runs_on = l.report_only ? "Hosted macOS runner" : "harklight-hosted runner";
-      tuple.legs.push({ leg: l.leg, suite: l.suite, repository: l.repository, runs_on, cell: "A",
-        exercises: l.exercises, report_only: l.report_only, note });
       const dir = `${work}/legs/${l.leg}`, src = `${work}/hosted/${l.file}`;
       fs.mkdirSync(`${dir}/result`, { recursive: true });
       let status = "error", result = null, suiteCommit = null;
@@ -146,6 +144,8 @@ merge() {
           suiteCommit = r.suite_commit ?? null;
           if (l.report_only) {
             const server = r.servers?.main;
+            // Hosted resolves its fixture independently. Credit the tuple App only for an exact build match.
+            if (r.versions?.app && r.versions.app === tuple.parts.app?.commit) l.exercises.push("app");
             note = [
               note,
               `App ${r.versions?.app || "revision unavailable"}`,
@@ -154,8 +154,11 @@ merge() {
               server?.source_commit && `commit ${server.source_commit}`,
               server?.package_sha256 && `package SHA-256 ${server.package_sha256}`,
             ].filter(Boolean).join(" · ");
-            const missing = ["IOS-01 (a)", "IOS-07"].filter(id =>
-              !r.operations.some(op => typeof op?.name === "string" && op.name.startsWith(`${id} `)));
+            const expected = [
+              ["IOS-01(a)", "IOS-01 (a) a signed-in phone reopens its account after an unreadable store"],
+              ["IOS-07", "IOS-07 sign out of a code-signed-in account"],
+            ];
+            const missing = expected.filter(([, name]) => !r.operations.some(op => op?.name === name)).map(([id]) => id);
             if (iosSelected && missing.length) {
               status = "error";
               detail = `missing journey evidence: ${missing.join(", ")}`;
@@ -163,6 +166,8 @@ merge() {
           }
         } catch { status = "error"; detail = `${l.file} could not be read`; }
       }
+      tuple.legs.push({ leg: l.leg, suite: l.suite, repository: l.repository, runs_on, cell: "A",
+        exercises: l.exercises, report_only: l.report_only, note });
       fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({ schema: 1, leg: l.leg, suite: l.suite, repository: l.repository,
         runs_on, suite_commit: suiteCommit, status, detail, note, result }, null, 2));
     }
