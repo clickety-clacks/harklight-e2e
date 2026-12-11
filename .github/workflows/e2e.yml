@@ -343,6 +343,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LEGS: ${{ needs.resolve.outputs.mac_legs }}
+          HARKLIGHT_E2E_PINNED_PROOF: ${{ inputs.server_archive != '' }}
         run: |
           export HARKLIGHT_E2E_AGENT_FILE=$(ls "$PWD"/agent-build/harklight-agent-*.tar.gz 2>/dev/null | head -1)
           export HARKLIGHT_E2E_MAC_SERVERS="$PWD/mac-servers"
