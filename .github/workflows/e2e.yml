@@ -24,6 +24,14 @@ on:
         description: "The feature flag this run is for (recorded in the report)"
         required: false
         default: ""
+      server_archive:
+        description: "Use an existing Server Actions Linux package as artifact-id:run-id:package-sha256 (Server commit candidates only)"
+        required: false
+        default: ""
+      archive_access_only:
+        description: "Verify pinned archive transport without starting test suites"
+        type: boolean
+        default: false
       hosted_server:
         description: "The Server tag Hosted production runs, for the Web's cell B (lib/full-run.sh fills it in)"
         required: false
@@ -60,8 +68,14 @@ jobs:
           CHANGE: ${{ inputs.change }}
           FLAG: ${{ inputs.flag }}
           HOSTED_SERVER: ${{ inputs.hosted_server }}
+          SERVER_ARCHIVE: ${{ inputs.server_archive }}
+          ARCHIVE_ACCESS_ONLY: ${{ inputs.archive_access_only }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$ARCHIVE_ACCESS_ONLY" == true && -z "$SERVER_ARCHIVE" ]]; then
+            echo "archive_access_only requires server_archive" >&2
+            exit 1
+          fi
           all=$(node lib/tuple.mjs tuple)
           pick() { node -e 'const [l, mac] = [JSON.parse(process.argv[1]), process.argv[2] === "mac"];
             process.stdout.write(JSON.stringify(l.filter(x => x.runs_on.startsWith("xcode") === mac)))' "$all" "$1"; }
@@ -99,29 +113,44 @@ jobs:
           name: tuple
           path: tuple/tuple.json
 
-  # A Server candidate given as a commit is built once with the Server's own scripts/build-package.sh, the way its
-  # history workflow builds a candidate, and handed to the Linux legs.
+  # Hand one Linux package to the legs. A pinned artifact replaces the source build.
   linux-server:
     needs: resolve
     if: needs.resolve.outputs.server_source == 'commit'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        if: inputs.server_archive != ''
+      - uses: actions/download-artifact@v4
+        if: inputs.server_archive != ''
+        with:
+          name: tuple
+          path: tuple
+      - name: Fetch pinned Server package
+        if: inputs.server_archive != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash lib/pinned-server-archive.sh tuple/tuple.json linux-server
+      - uses: actions/checkout@v4
+        if: inputs.server_archive == ''
         with:
           repository: clickety-clacks/harklight-server
           ref: ${{ needs.resolve.outputs.server_commit }}
           path: server-src
       - id: toolchain
+        if: inputs.server_archive == ''
         run: |
           ci=server-src/.github/workflows/server-ci.yml
           echo "otp=$(sed -nE "s/^[[:space:]]+otp-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
           echo "elixir=$(sed -nE "s/^[[:space:]]+elixir-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
       - uses: erlef/setup-beam@v1
+        if: inputs.server_archive == ''
         with:
           otp-version: ${{ steps.toolchain.outputs.otp }}
           elixir-version: ${{ steps.toolchain.outputs.elixir }}
           version-type: strict
       - working-directory: server-src
+        if: inputs.server_archive == ''
         run: |
           scripts/build-package.sh "$GITHUB_WORKSPACE/linux-server"
           (cd "$GITHUB_WORKSPACE/linux-server" && sha256sum --check SHA256SUMS)
@@ -133,7 +162,7 @@ jobs:
   # An Agent candidate given as a commit, built once per platform the way its release workflow builds it.
   agent-build:
     needs: resolve
-    if: needs.resolve.outputs.agent_platforms != '[]'
+    if: ${{ !inputs.archive_access_only && needs.resolve.outputs.agent_platforms != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -161,7 +190,7 @@ jobs:
 
   leg:
     needs: [resolve, linux-server, agent-build]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -216,7 +245,7 @@ jobs:
   # handed to every Mac leg.
   mac-server:
     needs: resolve
-    if: needs.resolve.outputs.mac_build_commits != '[]'
+    if: ${{ !inputs.archive_access_only && needs.resolve.outputs.mac_build_commits != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -257,7 +286,7 @@ jobs:
   # concurrent macOS runners instead of one per leg. A failing leg reports and the next one runs.
   mac:
     needs: [resolve, mac-server, agent-build]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
     name: "mac legs"
     runs-on: xcode-27
     steps:
@@ -314,6 +343,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LEGS: ${{ needs.resolve.outputs.mac_legs }}
+          HARKLIGHT_E2E_PINNED_PROOF: ${{ inputs.server_archive != '' }}
         run: |
           export HARKLIGHT_E2E_AGENT_FILE=$(ls "$PWD"/agent-build/harklight-agent-*.tar.gz 2>/dev/null | head -1)
           export HARKLIGHT_E2E_MAC_SERVERS="$PWD/mac-servers"
@@ -338,7 +368,7 @@ jobs:
 
   report:
     needs: [resolve, leg, mac]
-    if: always() && needs.resolve.result == 'success'
+    if: always() && !inputs.archive_access_only && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -63,6 +63,17 @@ if [[ -n ${HARKLIGHT_E2E_SERVER_DIR:-} ]]; then
   [[ -f $HARKLIGHT_E2E_SERVER_DIR/BUILD_INFO ]] || { fail "no Server build in $HARKLIGHT_E2E_SERVER_DIR"; exit; }
   server_pkg=$HARKLIGHT_E2E_SERVER_DIR
   server_json=$(node -e 'process.stdout.write(JSON.stringify({ part: "server", tag: process.argv[1] || null, commit: process.argv[2], built_on_runner: true }))' "$server_tag" "$server_commit")
+  if [[ ${HARKLIGHT_E2E_PINNED_PROOF:-} == true ]]; then
+    if ! grep -Fxq "source_commit=$server_commit" "$server_pkg/BUILD_INFO"; then
+      fail "Mac Server BUILD_INFO does not match $server_commit"; exit
+    fi
+    package_digest=$(tar -cf - -C "$server_pkg" . | shasum -a 256) || { fail "could not hash Mac Server package"; exit; }
+    server_json=$(node -e '
+      const fs = require("fs"), [original, dir, digest] = process.argv.slice(1);
+      const build_info = fs.readFileSync(`${dir}/BUILD_INFO`, "utf8");
+      process.stdout.write(JSON.stringify({ ...JSON.parse(original), platform: "macos-arm64",
+        package_snapshot_sha256: digest, package_snapshot_format: "tar", build_info }));'       "$server_json" "$server_pkg" "${package_digest%% *}")
+  fi
 elif [[ -z $server_tag ]]; then
   [[ -f ${HARKLIGHT_E2E_SERVER_FILE:-} ]] || { fail "no Server package was built for commit $server_commit"; exit; }
   server_pkg=$HARKLIGHT_E2E_SERVER_FILE
@@ -212,7 +223,9 @@ if [[ $(L stack) == true ]]; then
   server_json=$(node -e '
     const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
     const f = JSON.parse(process.argv[2]);
-    process.stdout.write(JSON.stringify({ tag: f.tag, version: s.version, package_sha256: s.package_sha256, source_commit: s.source_commit, ...(f.upgrades_to ? { upgrades_to: f.upgrades_to } : {}) }));' \
+    process.stdout.write(JSON.stringify({ tag: f.tag, version: s.version, package_sha256: s.package_sha256, source_commit: s.source_commit, ...(f.upgrades_to ? { upgrades_to: f.upgrades_to } : {}),
+      ...(f.build_info ? { platform: f.platform, package_snapshot_sha256: f.package_snapshot_sha256,
+        package_snapshot_format: f.package_snapshot_format, build_info: f.build_info } : {}) }));' \
     "$root/stack.json" "$server_json")
 
 fi
