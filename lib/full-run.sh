@@ -9,7 +9,7 @@
 #       Prints {"public_run": ID, "hosted_run": ID|null, "hosted_server": TAG|null}.
 #   lib/full-run.sh merge <public run id> <hosted run id|-> <out dir>
 #       Downloads both runs' results and writes <out>/e2e-report.json and <out>/summary.md, with Hosted's
-#       rows as leg `hosted` and the Web journeys it ran on the Hosted stack as leg `hosted-web`.
+#       rows as `hosted`, `hosted-web`, and separate report-only iPhone and iPad legs.
 #       Exits 0 when the merged run passed, 1 otherwise.
 #
 # Nothing waits here for a run to finish: start, then merge once both runs have completed.
@@ -111,7 +111,7 @@ merge() {
       { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
     const iosSelected = tuple.suite_select === "all" ||
-      (url && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
+      ((hostedSelected || url) && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
     for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
       const file = `${suite}/result.json`;
       if (iosSelected || fs.existsSync(`${work}/hosted/${file}`)) {
@@ -155,7 +155,7 @@ merge() {
               server?.package_sha256 && `package SHA-256 ${server.package_sha256}`,
             ].filter(Boolean).join(" · ");
             const missing = ["IOS-01 (a)", "IOS-07"].filter(id =>
-              !r.operations.some(op => op?.name?.startsWith(`${id} `)));
+              !r.operations.some(op => typeof op?.name === "string" && op.name.startsWith(`${id} `)));
             if (iosSelected && missing.length) {
               status = "error";
               detail = `missing journey evidence: ${missing.join(", ")}`;
