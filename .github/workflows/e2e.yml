@@ -24,6 +24,10 @@ on:
         description: "The feature flag this run is for (recorded in the report)"
         required: false
         default: ""
+      server_archive:
+        description: "Use an existing Server Actions Linux package as artifact-id:run-id:package-sha256 (Server commit candidates only)"
+        required: false
+        default: ""
       hosted_server:
         description: "The Server tag Hosted production runs, for the Web's cell B (lib/full-run.sh fills it in)"
         required: false
@@ -60,6 +64,7 @@ jobs:
           CHANGE: ${{ inputs.change }}
           FLAG: ${{ inputs.flag }}
           HOSTED_SERVER: ${{ inputs.hosted_server }}
+          SERVER_ARCHIVE: ${{ inputs.server_archive }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           all=$(node lib/tuple.mjs tuple)
@@ -99,29 +104,44 @@ jobs:
           name: tuple
           path: tuple/tuple.json
 
-  # A Server candidate given as a commit is built once with the Server's own scripts/build-package.sh, the way its
-  # history workflow builds a candidate, and handed to the Linux legs.
+  # Hand one Linux package to the legs. A pinned artifact replaces the source build.
   linux-server:
     needs: resolve
     if: needs.resolve.outputs.server_source == 'commit'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        if: inputs.server_archive != ''
+      - uses: actions/download-artifact@v4
+        if: inputs.server_archive != ''
+        with:
+          name: tuple
+          path: tuple
+      - name: Fetch pinned Server package
+        if: inputs.server_archive != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash lib/pinned-server-archive.sh tuple/tuple.json linux-server
+      - uses: actions/checkout@v4
+        if: inputs.server_archive == ''
         with:
           repository: clickety-clacks/harklight-server
           ref: ${{ needs.resolve.outputs.server_commit }}
           path: server-src
       - id: toolchain
+        if: inputs.server_archive == ''
         run: |
           ci=server-src/.github/workflows/server-ci.yml
           echo "otp=$(sed -nE "s/^[[:space:]]+otp-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
           echo "elixir=$(sed -nE "s/^[[:space:]]+elixir-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
       - uses: erlef/setup-beam@v1
+        if: inputs.server_archive == ''
         with:
           otp-version: ${{ steps.toolchain.outputs.otp }}
           elixir-version: ${{ steps.toolchain.outputs.elixir }}
           version-type: strict
       - working-directory: server-src
+        if: inputs.server_archive == ''
         run: |
           scripts/build-package.sh "$GITHUB_WORKSPACE/linux-server"
           (cd "$GITHUB_WORKSPACE/linux-server" && sha256sum --check SHA256SUMS)
