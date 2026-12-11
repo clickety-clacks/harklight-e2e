@@ -28,6 +28,10 @@ on:
         description: "Use an existing Server Actions Linux package as artifact-id:run-id:package-sha256 (Server commit candidates only)"
         required: false
         default: ""
+      archive_access_only:
+        description: "Verify pinned archive transport without starting test suites"
+        type: boolean
+        default: false
       hosted_server:
         description: "The Server tag Hosted production runs, for the Web's cell B (lib/full-run.sh fills it in)"
         required: false
@@ -65,8 +69,13 @@ jobs:
           FLAG: ${{ inputs.flag }}
           HOSTED_SERVER: ${{ inputs.hosted_server }}
           SERVER_ARCHIVE: ${{ inputs.server_archive }}
+          ARCHIVE_ACCESS_ONLY: ${{ inputs.archive_access_only }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$ARCHIVE_ACCESS_ONLY" == true && -z "$SERVER_ARCHIVE" ]]; then
+            echo "archive_access_only requires server_archive" >&2
+            exit 1
+          fi
           all=$(node lib/tuple.mjs tuple)
           pick() { node -e 'const [l, mac] = [JSON.parse(process.argv[1]), process.argv[2] === "mac"];
             process.stdout.write(JSON.stringify(l.filter(x => x.runs_on.startsWith("xcode") === mac)))' "$all" "$1"; }
@@ -153,7 +162,7 @@ jobs:
   # An Agent candidate given as a commit, built once per platform the way its release workflow builds it.
   agent-build:
     needs: resolve
-    if: needs.resolve.outputs.agent_platforms != '[]'
+    if: ${{ !inputs.archive_access_only && needs.resolve.outputs.agent_platforms != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -181,7 +190,7 @@ jobs:
 
   leg:
     needs: [resolve, linux-server, agent-build]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -236,7 +245,7 @@ jobs:
   # handed to every Mac leg.
   mac-server:
     needs: resolve
-    if: needs.resolve.outputs.mac_build_commits != '[]'
+    if: ${{ !inputs.archive_access_only && needs.resolve.outputs.mac_build_commits != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -277,7 +286,7 @@ jobs:
   # concurrent macOS runners instead of one per leg. A failing leg reports and the next one runs.
   mac:
     needs: [resolve, mac-server, agent-build]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
     name: "mac legs"
     runs-on: xcode-27
     steps:
@@ -358,7 +367,7 @@ jobs:
 
   report:
     needs: [resolve, leg, mac]
-    if: always() && needs.resolve.result == 'success'
+    if: always() && !inputs.archive_access_only && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
