@@ -56,6 +56,7 @@ the summary, not counted in its verdict.
 ```sh
 lib/full-run.sh run
 lib/full-run.sh run --candidate server=v0.2.66 --candidate app=feature-branch --out report
+lib/full-run.sh run --select full --candidate app=feature-branch
 ```
 
 The command starts fresh isolated test stacks. It uses the highest numbered Hosted `prod-N` tag,
@@ -64,8 +65,10 @@ public TestFlight App. Agent, Tightbeam and pack default to their current releas
 `--candidate part=build[,part=build...]` to override any part. Repeat the option to supply more
 overrides. `--change` and `--flag` label the run in the report.
 
-The command runs the full suite, including Hosted's iPhone and iPad journeys, and waits for both
-workflows even if one fails. It prints both run links and the merged summary, writes
+By default the command runs all Hosted journeys, including iPhone and iPad, alongside the public
+Linux suites and the App library suite. App release owners use `--select full` to add the
+standalone public iPhone and iPad suites and the applicable compatibility and upgrade cells.
+Both modes wait for both workflows even if one fails. The command prints both run links and the merged summary, writes
 `e2e-report.json` and `summary.md` to `--out` (default `report`), and exits 0 for a pass or 1 for a fail.
 
 For automation that resumes after the workflows finish, `run --dispatch-only` returns the two run IDs as JSON
