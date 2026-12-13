@@ -86,7 +86,7 @@ launch() (
     candidate=$(node --input-type=module -e '
       import { readFileSync } from "node:fs";
       import { pathToFileURL } from "node:url";
-      const [resolver, file, raw] = process.argv.slice(1);
+      const [file, resolver, raw] = process.argv.slice(1);
       const { parseCandidate } = await import(pathToFileURL(resolver));
       const { parts } = JSON.parse(readFileSync(file));
       console.log(Object.entries(parseCandidate(raw)).flatMap(([name, build]) => {
@@ -94,7 +94,7 @@ launch() (
         if (["app", "agent"].includes(name) && build === "current") return [];
         const pinned = part.tag ?? (part.source === "bundled" ? build : part.commit ?? build);
         return [name + "=" + pinned];
-      }).join(","));' "$here/tuple.mjs" "$tuple/tuple.json" "$candidate")
+      }).join(","));' "$tuple/tuple.json" "$here/tuple.mjs" "$candidate")
   fi
   public_run=$(dispatch "$E2E" e2e.yml main "candidate=$candidate" "select=$select" "change=$change" "flag=$flag" \
     "hosted_server=$hosted_server" "baseline=$baseline")
