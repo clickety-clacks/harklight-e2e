@@ -68,6 +68,10 @@ The command runs the full suite, including Hosted's iPhone and iPad journeys, an
 workflows even if one fails. It prints both run links and the merged summary, writes
 `e2e-report.json` and `summary.md` to `--out` (default `report`), and exits 0 for a pass or 1 for a fail.
 
+For automation that resumes after the workflows finish, `run --dispatch-only` returns the two run IDs as JSON
+immediately after dispatch. Once both runs finish, use `lib/full-run.sh merge <public_run> <hosted_run> report --prerelease`
+to include the Hosted simulator journeys in the verdict.
+
 **Public workflow only.**
 
 ```

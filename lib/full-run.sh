@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Start a public run and Hosted's private leg with your authenticated GitHub CLI.
 #
-#   lib/full-run.sh run [--candidate <part=build,...>] [--out <dir>] [--change X] [--flag F]
+#   lib/full-run.sh run [--candidate <part=build,...>] [--out <dir>] [--change X] [--flag F] [--dispatch-only]
 #       Runs the full suite at the production defaults, with Hosted's iPhone and iPad journeys.
 #       Waits for both runs, prints their links and the summary, and exits with the merged verdict.
 #       Writes e2e-report.json and summary.md to the output directory (default: report).
+#       With --dispatch-only, prints the same run IDs as start and returns after dispatch.
 #   lib/full-run.sh start [--candidate <part=build,...>] [--select full] [--change X] [--flag F]
 #       Starts the public run and, when selected, the private Hosted run.
 #       Prints {"public_run": ID, "hosted_run": ID|null, "hosted_server": TAG|null}.
-#   lib/full-run.sh merge <public run id> <hosted run id|-> <out dir>
+#   lib/full-run.sh merge <public run id> <hosted run id|-> <out dir> [--prerelease]
 #       Downloads both runs' results and writes <out>/e2e-report.json and <out>/summary.md,
 #       with any Hosted iPhone and iPad legs listed as report-only.
+#       Pass --prerelease for runs started with run --dispatch-only.
 #       Exits 0 when the merged run passed, 1 otherwise.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -41,7 +43,7 @@ hosted_production_server() {
 }
 
 launch() (
-  local mode=$1 candidate="" select=full change="" flag="" out=report
+  local mode=$1 candidate="" select=full change="" flag="" out=report dispatch_only=false
   shift
   while (($#)); do
     case "$mode:$1" in
@@ -50,6 +52,7 @@ launch() (
       *:--flag) flag=$2; shift 2 ;;
       start:--select) select=$2; shift 2 ;;
       run:--out) out=$2; shift 2 ;;
+      run:--dispatch-only) dispatch_only=true; shift ;;
       *) echo "unknown option $1" >&2; exit 2 ;;
     esac
   done
@@ -78,6 +81,21 @@ launch() (
   trap 'rm -rf "$tuple"' EXIT
   GITHUB_TOKEN=$(gh auth token) CANDIDATE=$candidate BASELINE=$baseline SELECT=$select HOSTED_SERVER=$hosted_server \
     node "$here/tuple.mjs" "$tuple" >/dev/null
+  if [[ $mode == run ]]; then
+    # Resolve moving App and Agent aliases only once, and pass commit candidates by SHA.
+    candidate=$(node --input-type=module -e '
+      import { readFileSync } from "node:fs";
+      import { pathToFileURL } from "node:url";
+      const [resolver, file, raw] = process.argv.slice(1);
+      const { parseCandidate } = await import(pathToFileURL(resolver));
+      const { parts } = JSON.parse(readFileSync(file));
+      console.log(Object.entries(parseCandidate(raw)).flatMap(([name, build]) => {
+        const part = parts[name];
+        if (["app", "agent"].includes(name) && build === "current") return [];
+        const pinned = part.tag ?? (part.source === "bundled" ? build : part.commit ?? build);
+        return [name + "=" + pinned];
+      }).join(","));' "$here/tuple.mjs" "$tuple/tuple.json" "$candidate")
+  fi
   public_run=$(dispatch "$E2E" e2e.yml main "candidate=$candidate" "select=$select" "change=$change" "flag=$flag" \
     "hosted_server=$hosted_server" "baseline=$baseline")
   echo "Public run: https://github.com/$E2E/actions/runs/$public_run" >&2
@@ -92,7 +110,7 @@ launch() (
       const web = p.web.source === "bundled" ? "bundled" : p.web.commit;
       const inputs = ["server=" + (p.server.tag ?? p.server.commit), "agent=" + (p.agent.tag ?? p.agent.commit),
         "web=" + web, "select=" + t.suite_select];
-      if (mode === "run") inputs.push("hosted_ref=" + p.hosted.ref, "hosted_ios_app=" + p.app.commit);
+      if (mode === "run") inputs.push("hosted_ref=" + p.hosted.ref, "hosted_ios_app=" + p.app.commit, "customer_journeys=true");
       console.log(inputs.join("\n"));' "$tuple/tuple.json" "$mode")
     local args=()
     while IFS= read -r line; do args+=("$line"); done <<<"$inputs"
@@ -106,11 +124,11 @@ launch() (
     hosted_run=$(dispatch "$HOSTED" e2e-leg.yml "$ref" "${args[@]}" "correlation=$public_run")
     echo "Hosted run: https://github.com/$HOSTED/actions/runs/$hosted_run" >&2
   fi
-  if [[ $mode == run ]]; then
+  if [[ $mode == run && $dispatch_only == false ]]; then
     # Watch to completion even when a workflow fails. The merged report supplies the verdict.
     gh run watch "$public_run" -R "$E2E" >/dev/null
     gh run watch "$hosted_run" -R "$HOSTED" >/dev/null
-    merge "$public_run" "$hosted_run" "$out" run
+    merge "$public_run" "$hosted_run" "$out" --prerelease
   else
     node -e 'const [p, h, s] = process.argv.slice(1); console.log(JSON.stringify({ public_run: Number(p), hosted_run: h === "null" ? null : Number(h), hosted_server: s || null }))' \
       "$public_run" "$hosted_run" "$hosted_server"
@@ -139,7 +157,7 @@ merge() {
       { leg: "hosted", suite: "hosted", repository: "harklight-hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
       { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
-    const paired = e.MERGE_MODE === "run";
+    const paired = e.MERGE_MODE === "--prerelease";
     const iosSelected = paired || tuple.suite_select === "all" ||
       ((hostedSelected || url) && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
     for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
@@ -205,10 +223,10 @@ merge() {
   # The public legs arrive as legs/leg-<name>/; the report finds each by its leg.json.
   local code=0
   local summary=/dev/null
-  if [[ $mode == run ]]; then summary="$work/summary.md"; fi
+  if [[ $mode == --prerelease ]]; then summary="$work/summary.md"; fi
   GITHUB_RUN_ID=$public_run GITHUB_REPOSITORY=$E2E GITHUB_SERVER_URL=https://github.com \
     node "$here/report.mjs" "$work/tuple.json" "$work/legs" "$out" >"$summary" || code=$?
-  if [[ $mode == run ]]; then
+  if [[ $mode == --prerelease ]]; then
     cat "$summary"
   else
     echo "$out/e2e-report.json"
@@ -220,5 +238,5 @@ merge() {
 case ${1:-} in
   run|start) launch "$@" ;;
   merge) shift; merge "$@" ;;
-  *) sed -n '2,14p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac
