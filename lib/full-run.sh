@@ -30,27 +30,33 @@ dispatch() {
 }
 
 wait_for_run() {
-  local repo=$1 run=$2 response retry remaining reset until_reset
+  local repo=$1 run=$2 response code rate_message retry remaining reset until_reset
   while :; do
     # A status request is enough here. The artifacts provide the job results.
-    if response=$(gh api --include "repos/$repo/actions/runs/$run" --jq .status); then
+    if response=$(gh api --include "repos/$repo/actions/runs/$run" --jq .status 2>&1); then
       if [[ ${response##*$'\n'} == completed ]]; then return 0; fi
       sleep 60
       continue
     fi
 
-    read -r retry remaining reset <<<"$(awk '
+    read -r code rate_message retry remaining reset <<<"$(awk '
       BEGIN { remaining = -1 }
+      /^HTTP\// { code = $2 + 0 }
+      tolower($0) ~ /rate limit/ { rate_message = 1 }
       tolower($1) == "retry-after:" { retry = $2 + 0 }
       tolower($1) == "x-ratelimit-remaining:" { remaining = $2 + 0 }
       tolower($1) == "x-ratelimit-reset:" { reset = $2 + 0 }
-      END { printf "%d %d %d\n", retry, remaining, reset }' <<<"$response")"
+      END { printf "%d %d %d %d %d\n", code, rate_message, retry, remaining, reset }' <<<"$response")"
+    if (( code != 429 && (code != 403 || (!rate_message && remaining != 0)) )); then
+      printf '%s\n' "${response##*$'\n'}" >&2
+      return 1
+    fi
     if (( remaining == 0 && reset > 0 )); then
       until_reset=$((reset - $(date +%s) + 1))
       if (( until_reset < 1 )); then until_reset=1; fi
       if (( until_reset > retry )); then retry=$until_reset; fi
     fi
-    if (( retry <= 0 )); then return 1; fi
+    if (( retry <= 0 )); then retry=60; fi
     echo "GitHub rate limit while waiting for $repo run $run. Resuming in $retry seconds." >&2
     sleep "$retry"
   done
