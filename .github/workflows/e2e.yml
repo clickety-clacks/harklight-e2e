@@ -105,7 +105,47 @@ jobs:
           echo "mac_commit_3=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[2] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
-          # An Agent candidate given as a commit is built for each platform a leg runs it on.
+          # Signup/sign-in runs first, before the client suites, for every release run.
+  selfhosted-signin:
+    needs: [resolve, linux-server]
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && (inputs.select == 'full' || inputs.select == 'prerelease' || inputs.select == 'all' || contains(inputs.select, 'enroll') || contains(inputs.select, 'install')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuple
+          path: tuple
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.server_source == 'commit'
+        with:
+          name: linux-server
+          path: linux-server
+      - name: Fresh self-hosted owner signup and returning sign-in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p selfhosted-signin
+          if [[ '${{ needs.resolve.outputs.server_source }}' == commit ]]; then
+            package=$(find "$PWD/linux-server" -name 'harklight-server-*.tar.gz' -print -quit)
+          else
+            tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')
+            package=$(lib/fetch.sh server "$tag" "$PWD/linux-server" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)')
+          fi
+          cd suites/selfhosted-signin
+          npm ci
+          npx playwright install --with-deps chromium
+          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selfhosted-signin
+          path: selfhosted-signin
+
+  # An Agent candidate given as a commit is built for each platform a leg runs it on.
           echo "agent_commit=$(node -e 'const a = require("./tuple/tuple.json").parts.agent; process.stdout.write(a.source === "commit" ? a.commit : "")')" >> "$GITHUB_OUTPUT"
           echo "agent_platforms=$(node -e 'const t = require("./tuple/tuple.json");
             if (t.parts.agent.source !== "commit") { process.stdout.write("[]"); process.exit(0); }
@@ -194,7 +234,7 @@ jobs:
           path: harklight-agent-${{ matrix.platform }}.tar.gz
 
   leg:
-    needs: [resolve, linux-server, agent-build]
+    needs: [resolve, linux-server, agent-build, selfhosted-signin]
     if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
     strategy:
       fail-fast: false
@@ -290,7 +330,7 @@ jobs:
   # Every Mac leg of the run in one Mac job, one after another, so a run takes one of the organisation's few
   # concurrent macOS runners instead of one per leg. A failing leg reports and the next one runs.
   mac:
-    needs: [resolve, mac-server, agent-build]
+    needs: [resolve, mac-server, agent-build, selfhosted-signin]
     if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
     name: "mac legs"
     runs-on: xcode-27
@@ -372,7 +412,7 @@ jobs:
           path: legs
 
   report:
-    needs: [resolve, leg, mac]
+    needs: [resolve, leg, mac, selfhosted-signin]
     if: always() && !inputs.archive_access_only && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     steps:
@@ -407,4 +447,7 @@ jobs:
       - name: Result
         env:
           STATUS: ${{ steps.merge.outputs.status }}
-        run: exit "$STATUS"
+          SIGNIN: ${{ needs.selfhosted-signin.result }}
+        run: |
+          [[ "$SIGNIN" == success || "$SIGNIN" == skipped ]] || exit 1
+          exit "$STATUS"

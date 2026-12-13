@@ -176,3 +176,25 @@ lib/full-run.sh run --candidate hosted=<hosted-ref>,agent=<agent-ref> --out repo
 The Hosted journeys live in `e2e/journeys/h06-signup-trials.spec.ts` in the private
 Hosted repository and are selected by `hosted-onboarding` or `enroll` as well as
 the full prerelease run.
+
+### Self-hosted owner signup and sign-in
+
+The public workflow runs `suites/selfhosted-signin/journey.mjs` first, before
+client suites, for `full`, `prerelease`, `all`, `enroll` and `install` runs. It
+extracts the exact Server package under test, bootstraps a fresh private state
+with an HTTPS web address, starts that package and drives Chromium with a
+resident virtual passkey. The owner creates an account, reaches the inbox,
+signs out, sees normal sign-in, and signs in again with the passkey. It also
+checks that both create endpoints refuse a claimed owner. No owner sign-in code
+is used. The `selfhosted-signin` artifact retains the journey result and Server
+log; a failure fails the workflow's final result.
+
+To run just the journey against a local package:
+
+```sh
+cd suites/selfhosted-signin
+npm ci
+npx playwright install --with-deps chromium
+mkdir -p /tmp/owner-journey-result
+node journey.mjs /absolute/path/to/harklight-server-package.tar.gz /tmp/owner-journey-result
+```
