@@ -50,6 +50,16 @@ try {
     catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
   }
   await page.getByRole('heading', { name: 'Create your Harklight account', exact: true }).waitFor();
+  await page.getByRole('link', {name: 'Sign in with a one-time code', exact: true}).click();
+  await page.getByRole('heading', {name: 'Sign in to Harklight', exact: true}).waitFor();
+  await page.getByLabel('One-time code').waitFor();
+  // The app's return context survives the recovery link on an unclaimed Server.
+  await page.goto(origin + '/sign-in?return=app&transaction=app-return-check');
+  await page.getByRole('link', {name: 'Sign in with a one-time code', exact: true}).click();
+  assert.equal(new URL(page.url()).searchParams.get('return'), 'app');
+  assert.equal(new URL(page.url()).searchParams.get('transaction'), 'app-return-check');
+  await page.getByLabel('One-time code').waitFor();
+  await page.goto(origin + '/sign-in');
   // A challenge issued while unclaimed must also be refused after the account is claimed.
   const staleOptions = await page.evaluate(async () => (await fetch('/sign-in/create/options', { method: 'POST', headers: {'content-type': 'application/json'}, body: '{}' })).json());
   assert.ok(staleOptions.reference);
