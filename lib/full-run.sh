@@ -82,19 +82,33 @@ launch() (
   GITHUB_TOKEN=$(gh auth token) CANDIDATE=$candidate BASELINE=$baseline SELECT=$select HOSTED_SERVER=$hosted_server \
     node "$here/tuple.mjs" "$tuple" >/dev/null
   if [[ $mode == run ]]; then
-    # Resolve moving App and Agent aliases only once, and pass commit candidates by SHA.
-    candidate=$(node --input-type=module -e '
+    # Pass the same resolved builds to both workflows. Keep current and previous
+    # aliases out of the candidate cells, as they are in the resolved tuple.
+    local builds
+    builds=$(node --input-type=module -e '
       import { readFileSync } from "node:fs";
       import { pathToFileURL } from "node:url";
-      const [file, resolver, raw] = process.argv.slice(1);
+      const [file, resolver, raw, defaults] = process.argv.slice(1);
       const { parseCandidate } = await import(pathToFileURL(resolver));
       const { parts } = JSON.parse(readFileSync(file));
-      console.log(Object.entries(parseCandidate(raw)).flatMap(([name, build]) => {
+      const baseline = parseCandidate(defaults);
+      const candidates = parseCandidate(raw);
+      for (const [name, build] of Object.entries(candidates)) {
         const part = parts[name];
-        if (["app", "agent"].includes(name) && build === "current") return [];
-        const pinned = part.tag ?? (part.source === "bundled" ? build : part.commit ?? build);
-        return [name + "=" + pinned];
-      }).join(","));' "$tuple/tuple.json" "$here/tuple.mjs" "$candidate")
+        const pinned = part.tag ?? part.commit ?? build;
+        if (part.candidate) candidates[name] = pinned;
+        else {
+          if (part.source !== "bundled") baseline[name] = pinned;
+          delete candidates[name];
+        }
+      }
+      const pairs = builds => Object.entries(builds).map(([name, build]) => name + "=" + build).join(",");
+      console.log(pairs(candidates));
+      console.log(pairs(baseline));' "$tuple/tuple.json" "$here/tuple.mjs" "$candidate" "$baseline")
+    {
+      IFS= read -r candidate
+      IFS= read -r baseline
+    } <<<"$builds"
   fi
   public_run=$(dispatch "$E2E" e2e.yml main "candidate=$candidate" "select=$select" "change=$change" "flag=$flag" \
     "hosted_server=$hosted_server" "baseline=$baseline")
