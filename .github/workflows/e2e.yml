@@ -112,6 +112,14 @@ jobs:
             const p = [{ platform: "linux-x86_64", runs_on: "ubuntu-24.04" }, { platform: "macos-arm64", runs_on: "xcode-27" }];
             const uses = runner => t.legs.some(l => l.runs_on.startsWith(runner) && !l.overrides?.agent);
             process.stdout.write(JSON.stringify(p.filter(x => uses(x.runs_on.startsWith("xcode") ? "xcode" : "ubuntu"))))')" >> "$GITHUB_OUTPUT"
+          # The signup job runs separately before the matrices; include its evidence in
+          # the standard tuple so paired prerelease merges count its result too.
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const file = "tuple/tuple.json", t = JSON.parse(fs.readFileSync(file));
+            const selected = ["full", "prerelease", "all"].includes(process.env.SELECT) || process.env.SELECT.split(",").some(a => ["enroll", "install"].includes(a));
+            if (selected) t.legs.push({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", exercises: ["server", "web"], cell: "A"});
+            fs.writeFileSync(file, JSON.stringify(t, null, 2));'
           cat tuple/tuple.json
       - uses: actions/upload-artifact@v4
         with:
@@ -198,10 +206,19 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
           node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin"
+      - name: Record signup leg
+        if: always()
+        run: |
+          mkdir -p selfhosted-signin
+          node -e '
+            const fs = require("fs"), dir = "selfhosted-signin";
+            const exists = fs.existsSync(`${dir}/result.json`);
+            const result = exists ? JSON.parse(fs.readFileSync(`${dir}/result.json`)) : null;
+            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status: result?.passed ? "passed" : "failed", detail: result?.operations?.[0]?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null}));'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: selfhosted-signin
+          name: leg-selfhosted-signin
           path: selfhosted-signin
 
   # An Agent candidate given as a commit, built once per platform the way its release workflow builds it.

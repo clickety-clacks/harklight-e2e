@@ -186,8 +186,8 @@ with an HTTPS web address, starts that package and drives Chromium with a
 resident virtual passkey. The owner creates an account, reaches the inbox,
 signs out, sees normal sign-in, and signs in again with the passkey. It also
 checks that both create endpoints refuse a claimed owner. No owner sign-in code
-is used. The `selfhosted-signin` artifact retains the journey result and Server
-log; a failure fails the workflow's final result.
+is used. The `leg-selfhosted-signin` artifact retains the journey result and Server
+log; its result is counted in the standard report and paired prerelease verdict.
 
 To run just the journey against a local package:
 
