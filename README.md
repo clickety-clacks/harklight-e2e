@@ -51,6 +51,25 @@ the summary, not counted in its verdict.
 
 ## Starting a run
 
+**Prerelease run.** From this checkout, with GitHub CLI access to both repositories, run:
+
+```sh
+lib/full-run.sh run
+lib/full-run.sh run --candidate server=v0.2.66 --candidate app=feature-branch --out report
+```
+
+The command starts fresh isolated test stacks. It uses the highest numbered Hosted `prod-N` tag,
+the Server release in that tag's production lock, the Web bundled in that Server, and the current
+public TestFlight App. Agent, Tightbeam and pack default to their current releases. Use
+`--candidate part=build[,part=build...]` to override any part. Repeat the option to supply more
+overrides. `--change` and `--flag` label the run in the report.
+
+The command runs the full suite, including Hosted's iPhone and iPad journeys, and waits for both
+workflows even if one fails. It prints both run links and the merged summary, writes
+`e2e-report.json` and `summary.md` to `--out` (default `report`), and exits 0 for a pass or 1 for a fail.
+
+**Public workflow only.**
+
 ```
 gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.2.47 -f select=full
 ```
