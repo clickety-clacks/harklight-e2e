@@ -105,47 +105,7 @@ jobs:
           echo "mac_commit_3=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[2] ?? "")' "$commits")" >> "$GITHUB_OUTPUT"
           echo "server_commit=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.commit)')" >> "$GITHUB_OUTPUT"
           echo "server_source=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.source)')" >> "$GITHUB_OUTPUT"
-          # Signup/sign-in runs first, before the client suites, for every release run.
-  selfhosted-signin:
-    needs: [resolve, linux-server]
-    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && (inputs.select == 'full' || inputs.select == 'prerelease' || inputs.select == 'all' || contains(inputs.select, 'enroll') || contains(inputs.select, 'install')) }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          name: tuple
-          path: tuple
-      - uses: actions/download-artifact@v4
-        if: needs.resolve.outputs.server_source == 'commit'
-        with:
-          name: linux-server
-          path: linux-server
-      - name: Fresh self-hosted owner signup and returning sign-in
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p selfhosted-signin
-          if [[ '${{ needs.resolve.outputs.server_source }}' == commit ]]; then
-            package=$(find "$PWD/linux-server" -name 'harklight-server-*.tar.gz' -print -quit)
-          else
-            tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')
-            package=$(lib/fetch.sh server "$tag" "$PWD/linux-server" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)')
-          fi
-          cd suites/selfhosted-signin
-          npm ci
-          npx playwright install --with-deps chromium
-          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: selfhosted-signin
-          path: selfhosted-signin
-
-  # An Agent candidate given as a commit is built for each platform a leg runs it on.
+          # An Agent candidate given as a commit is built for each platform a leg runs it on.
           echo "agent_commit=$(node -e 'const a = require("./tuple/tuple.json").parts.agent; process.stdout.write(a.source === "commit" ? a.commit : "")')" >> "$GITHUB_OUTPUT"
           echo "agent_platforms=$(node -e 'const t = require("./tuple/tuple.json");
             if (t.parts.agent.source !== "commit") { process.stdout.write("[]"); process.exit(0); }
@@ -203,6 +163,46 @@ jobs:
         with:
           name: linux-server
           path: linux-server/harklight-server-*-linux-x86_64.tar.gz
+
+  # Signup/sign-in runs first, before the client suites, for every release run.
+  selfhosted-signin:
+    needs: [resolve, linux-server]
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && (inputs.select == 'full' || inputs.select == 'prerelease' || inputs.select == 'all' || contains(inputs.select, 'enroll') || contains(inputs.select, 'install')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuple
+          path: tuple
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.server_source == 'commit'
+        with:
+          name: linux-server
+          path: linux-server
+      - name: Fresh self-hosted owner signup and returning sign-in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p selfhosted-signin
+          if [[ '${{ needs.resolve.outputs.server_source }}' == commit ]]; then
+            package=$(find "$PWD/linux-server" -name 'harklight-server-*.tar.gz' -print -quit)
+          else
+            tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')
+            package=$(lib/fetch.sh server "$tag" "$PWD/linux-server" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)')
+          fi
+          cd suites/selfhosted-signin
+          npm ci
+          npx playwright install --with-deps chromium
+          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selfhosted-signin
+          path: selfhosted-signin
 
   # An Agent candidate given as a commit, built once per platform the way its release workflow builds it.
   agent-build:
