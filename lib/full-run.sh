@@ -1,95 +1,156 @@
 #!/usr/bin/env bash
-# Start a run with Hosted's private leg, and merge both into one report (design 3.5 and 8.3).
-# Run by an agent with its own GitHub access: the public workflows hold no token, so nothing here runs in them.
+# Start a public run and Hosted's private leg with your authenticated GitHub CLI.
 #
-#   lib/full-run.sh start --candidate <part=build,...> [--select full] [--change X] [--flag F]
-#       Reads the Server version Hosted production runs (from harklight-hosted's newest prod-* tag) and passes
-#       it to the public run for the Web's cell B; starts e2e.yml here; starts harklight-hosted's e2e-leg.yml
-#       with the same builds when the selection includes Hosted (full, all, or a hosted-* area).
+#   lib/full-run.sh run [--candidate <part=build,...>] [--out <dir>] [--change X] [--flag F] [--dispatch-only]
+#       Runs the full suite at the production defaults, with Hosted's iPhone and iPad journeys.
+#       Waits for both runs, prints their links and the summary, and exits with the merged verdict.
+#       Writes e2e-report.json and summary.md to the output directory (default: report).
+#       With --dispatch-only, prints the same run IDs as start and returns after dispatch.
+#   lib/full-run.sh start [--candidate <part=build,...>] [--select full] [--change X] [--flag F]
+#       Starts the public run and, when selected, the private Hosted run.
 #       Prints {"public_run": ID, "hosted_run": ID|null, "hosted_server": TAG|null}.
-#   lib/full-run.sh merge <public run id> <hosted run id|-> <out dir>
-#       Downloads both runs' results and writes <out>/e2e-report.json and <out>/summary.md, with Hosted's
-#       rows as `hosted`, `hosted-web`, and separate report-only iPhone and iPad legs.
+#   lib/full-run.sh merge <public run id> <hosted run id|-> <out dir> [--prerelease]
+#       Downloads both runs' results and writes <out>/e2e-report.json and <out>/summary.md,
+#       with any Hosted iPhone and iPad legs listed as report-only.
+#       Pass --prerelease for runs started with run --dispatch-only.
 #       Exits 0 when the merged run passed, 1 otherwise.
-#
-# Nothing waits here for a run to finish: start, then merge once both runs have completed.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 E2E=clickety-clacks/harklight-e2e HOSTED=clickety-clacks/harklight-hosted
 
-# The newest run of a workflow started at or after a time, as GitHub lists it a few seconds after dispatch.
-run_after() {
-  local repo=$1 workflow=$2 since=$3 id=""
-  for _ in $(seq 1 20); do
-    id=$(gh run list -R "$repo" -w "$workflow" -e workflow_dispatch -L 10 --json databaseId,createdAt \
-      --jq "[.[] | select(.createdAt >= \"$since\")] | sort_by(.createdAt) | last | .databaseId // empty")
-    [[ -n $id ]] && { echo "$id"; return 0; }
-    sleep 3
+dispatch() {
+  local repo=$1 workflow=$2 ref=$3 input
+  shift 3
+  local args=()
+  for input in "$@"; do
+    args+=(-f "inputs[${input%%=*}]=${input#*=}")
   done
-  echo "could not find the $workflow run just started in $repo" >&2; return 1
+  gh api "repos/$repo/actions/workflows/$workflow/dispatches" -f ref="$ref" \
+    -F return_run_details=true "${args[@]}" --jq .workflow_run_id
+}
+
+hosted_production_tag() {
+  # Production deploys from prod-N tags; the newest is the highest N.
+  gh api "repos/$HOSTED/git/matching-refs/tags/prod-" \
+    --jq '[.[].ref | sub("refs/tags/prod-"; "") | select(test("^[0-9]+$")) | tonumber] | max // empty | "prod-\(.)"'
 }
 
 hosted_production_server() {
-  local tag
-  # Production deploys from prod-N tags; the newest is the highest N.
-  tag=$(gh api "repos/$HOSTED/git/matching-refs/tags/prod-" \
-    --jq '[.[].ref | sub("refs/tags/prod-"; "") | select(test("^[0-9]+$")) | tonumber] | max // empty | "prod-\(.)"') || return 1
+  local tag=$1
   [[ -n $tag ]] || return 1
   gh api "repos/$HOSTED/contents/deploy/server-lock/production.json?ref=$tag" --jq .content | base64 -d | node -e \
-    'const l = JSON.parse(require("fs").readFileSync(0)); process.stdout.write(l.tag ?? (l.version ? `v${l.version}` : ""))'
+    'const l = JSON.parse(require("fs").readFileSync(0)); process.stdout.write(l.tag ?? (l.version ? "v" + l.version : ""))'
 }
 
-start() {
-  local candidate="" select=full change="" flag=""
+launch() (
+  local mode=$1 candidate="" select=full change="" flag="" out=report dispatch_only=false
+  shift
   while (($#)); do
-    case $1 in
-      --candidate) candidate=$2; shift 2 ;; --select) select=$2; shift 2 ;;
-      --change) change=$2; shift 2 ;; --flag) flag=$2; shift 2 ;;
+    case "$mode:$1" in
+      *:--candidate) candidate="${candidate:+$candidate,}$2"; shift 2 ;;
+      *:--change) change=$2; shift 2 ;;
+      *:--flag) flag=$2; shift 2 ;;
+      start:--select) select=$2; shift 2 ;;
+      run:--out) out=$2; shift 2 ;;
+      run:--dispatch-only) dispatch_only=true; shift ;;
       *) echo "unknown option $1" >&2; exit 2 ;;
     esac
   done
-  local hosted_server
-  hosted_server=$(hosted_production_server 2>/dev/null) || hosted_server=""
-  [[ -n $hosted_server ]] || echo "note: could not read the Server version on Hosted production; the Web's cell B against it will not run" >&2
 
-  local since public_run
-  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  gh workflow run e2e.yml -R "$E2E" -f candidate="$candidate" -f select="$select" -f change="$change" -f flag="$flag" \
-    -f hosted_server="$hosted_server" >&2
-  public_run=$(run_after "$E2E" e2e.yml "$since")
-  echo "started public run $public_run" >&2
+  local hosted_tag hosted_server baseline=""
+  if [[ $mode == run ]]; then
+    hosted_tag=$(hosted_production_tag)
+    hosted_server=$(hosted_production_server "$hosted_tag")
+    if [[ -z $hosted_server ]]; then
+      echo "No Server tag in the Hosted production lock ($hosted_tag)" >&2
+      return 1
+    fi
+    local app agent
+    app=$(gh api repos/clickety-clacks/harklight-app/branches/public-testflight --jq .commit.sha)
+    agent=$(gh release view -R clickety-clacks/harklight-agent --json tagName --jq .tagName)
+    baseline="hosted=$hosted_tag,server=$hosted_server,app=$app,agent=$agent"
+  else
+    hosted_tag=$(hosted_production_tag 2>/dev/null) || hosted_tag=""
+    hosted_server=$(hosted_production_server "$hosted_tag" 2>/dev/null) || hosted_server=""
+    [[ -n $hosted_server ]] || echo "note: could not read the Server version on Hosted production; the Web's cell B against it will not run" >&2
+  fi
 
-  # The same builds for Hosted's leg, resolved the way the public run resolves them.
-  local tuple hosted_run=null
+  # Resolve the same builds for the public workflow and Hosted's leg.
+  local tuple public_run hosted_run=null
   tuple=$(mktemp -d)
-  GITHUB_TOKEN=$(gh auth token) CANDIDATE=$candidate SELECT=$select node "$here/tuple.mjs" "$tuple" >/dev/null
+  trap 'rm -rf "$tuple"' EXIT
+  GITHUB_TOKEN=$(gh auth token) CANDIDATE=$candidate BASELINE=$baseline SELECT=$select HOSTED_SERVER=$hosted_server \
+    node "$here/tuple.mjs" "$tuple" >/dev/null
+  if [[ $mode == run ]]; then
+    # Pass the same resolved builds to both workflows. Keep current and previous
+    # aliases out of the candidate cells, as they are in the resolved tuple.
+    local builds
+    builds=$(node --input-type=module -e '
+      import { readFileSync } from "node:fs";
+      import { pathToFileURL } from "node:url";
+      const [file, resolver, raw, defaults] = process.argv.slice(1);
+      const { parseCandidate } = await import(pathToFileURL(resolver));
+      const { parts } = JSON.parse(readFileSync(file));
+      const baseline = parseCandidate(defaults);
+      const candidates = parseCandidate(raw);
+      for (const [name, build] of Object.entries(candidates)) {
+        const part = parts[name];
+        const pinned = part.tag ?? part.commit ?? build;
+        if (part.candidate) candidates[name] = pinned;
+        else {
+          if (part.source !== "bundled") baseline[name] = pinned;
+          delete candidates[name];
+        }
+      }
+      const pairs = builds => Object.entries(builds).map(([name, build]) => name + "=" + build).join(",");
+      console.log(pairs(candidates));
+      console.log(pairs(baseline));' "$tuple/tuple.json" "$here/tuple.mjs" "$candidate" "$baseline")
+    {
+      IFS= read -r candidate
+      IFS= read -r baseline
+    } <<<"$builds"
+  fi
+  public_run=$(dispatch "$E2E" e2e.yml main "candidate=$candidate" "select=$select" "change=$change" "flag=$flag" \
+    "hosted_server=$hosted_server" "baseline=$baseline")
+  echo "Public run: https://github.com/$E2E/actions/runs/$public_run" >&2
+
   local suite_select
   suite_select=$(node -e 'process.stdout.write(require(process.argv[1]).suite_select)' "$tuple/tuple.json")
   if [[ $suite_select == all || $suite_select =~ (^|,)[[:space:]]*hosted- ]]; then
-    local inputs
+    local inputs hosted_ref ref
     inputs=$(node -e '
-      const t = require(process.argv[1]), p = t.parts;
-      const server = p.server.tag ?? p.server.commit, web = p.web.source === "bundled" ? "bundled" : p.web.commit;
-      // web_suite empty: Hosted runs the Web journeys of the Web under test (the web commit, or the Web the Server bundles).
-      process.stdout.write([`server=${server}`, `agent=${p.agent.tag ?? p.agent.commit}`, `web=${web}`, `select=${t.suite_select}`,
-        "web_suite="].join("\n"));' "$tuple/tuple.json")
+      const [file, mode] = process.argv.slice(1);
+      const t = require(file), p = t.parts;
+      const web = p.web.source === "bundled" ? "bundled" : p.web.commit;
+      const inputs = ["server=" + (p.server.tag ?? p.server.commit), "agent=" + (p.agent.tag ?? p.agent.commit),
+        "web=" + web, "select=" + t.suite_select];
+      if (mode === "run") inputs.push("hosted_ref=" + p.hosted.ref, "hosted_ios_app=" + p.app.commit, "customer_journeys=true");
+      console.log(inputs.join("\n"));' "$tuple/tuple.json" "$mode")
     local args=()
-    while IFS= read -r line; do args+=(-f "$line"); done <<<"$inputs"
-    # A Hosted candidate (a branch or tag of harklight-hosted) runs as the workflow's own ref.
-    local ref=()
-    local hosted_ref; hosted_ref=$(node -e 'const h = require(process.argv[1]).parts.hosted; process.stdout.write(h.candidate ? h.ref : "")' "$tuple/tuple.json")
-    [[ -n $hosted_ref ]] && ref=(--ref "$hosted_ref")
-    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    gh workflow run e2e-leg.yml -R "$HOSTED" ${ref[@]+"${ref[@]}"} "${args[@]}" -f correlation="$public_run" >&2
-    hosted_run=$(run_after "$HOSTED" e2e-leg.yml "$since")
+    while IFS= read -r line; do args+=("$line"); done <<<"$inputs"
+    # The prerelease workflow on main can check out the exact Hosted build for both fixtures.
+    # Standalone start still dispatches the candidate ref's own workflow.
+    ref=main
+    if [[ $mode == start ]]; then
+      hosted_ref=$(node -e 'process.stdout.write(require(process.argv[1]).parts.hosted.ref ?? "")' "$tuple/tuple.json")
+      ref=${hosted_ref:-main}
+    fi
+    hosted_run=$(dispatch "$HOSTED" e2e-leg.yml "$ref" "${args[@]}" "correlation=$public_run")
+    echo "Hosted run: https://github.com/$HOSTED/actions/runs/$hosted_run" >&2
   fi
-  rm -rf "$tuple"
-  node -e 'const [p, h, s] = process.argv.slice(1); process.stdout.write(JSON.stringify({ public_run: Number(p), hosted_run: h === "null" ? null : Number(h), hosted_server: s || null }) + "\n")' \
-    "$public_run" "$hosted_run" "$hosted_server"
-}
+  if [[ $mode == run && $dispatch_only == false ]]; then
+    # Watch to completion even when a workflow fails. The merged report supplies the verdict.
+    gh run watch "$public_run" -R "$E2E" >/dev/null
+    gh run watch "$hosted_run" -R "$HOSTED" >/dev/null
+    merge "$public_run" "$hosted_run" "$out" --prerelease
+  else
+    node -e 'const [p, h, s] = process.argv.slice(1); console.log(JSON.stringify({ public_run: Number(p), hosted_run: h === "null" ? null : Number(h), hosted_server: s || null }))' \
+      "$public_run" "$hosted_run" "$hosted_server"
+  fi
+)
 
 merge() {
-  local public_run=${1:?public run id} hosted_run=${2:?hosted run id or -} out=${3:?out dir}
+  local public_run=${1:?public run id} hosted_run=${2:?hosted run id or -} out=${3:?out dir} mode=${4:-merge}
   local work; work=$(mktemp -d)
   gh run download "$public_run" -R "$E2E" -n tuple -D "$work/tuple"
   gh run download "$public_run" -R "$E2E" -p 'leg-*' -D "$work/legs" || true
@@ -100,7 +161,7 @@ merge() {
     gh run download "$hosted_run" -R "$HOSTED" -n hosted-e2e-result -D "$work/hosted" || hosted_status="no hosted-e2e-result artifact ($hosted_status)"
   fi
   # Add Hosted evidence to the public tuple before the existing report merge.
-  HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status node -e '
+  HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status MERGE_MODE=$mode node -e '
     const fs = require("fs"), e = process.env, [work] = process.argv.slice(1);
     const tuple = JSON.parse(fs.readFileSync(`${work}/tuple/tuple.json`));
     const hostedSelected = tuple.suite_select === "all" || tuple.suite_select.split(",").some(a => a.trim().startsWith("hosted-"));
@@ -110,17 +171,18 @@ merge() {
       { leg: "hosted", suite: "hosted", repository: "harklight-hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
       { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
-    const iosSelected = tuple.suite_select === "all" ||
+    const paired = e.MERGE_MODE === "--prerelease";
+    const iosSelected = paired || tuple.suite_select === "all" ||
       ((hostedSelected || url) && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
     for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
       const file = `${suite}/result.json`;
       if (iosSelected || fs.existsSync(`${work}/hosted/${file}`)) {
-        legs.push({ leg: suite, suite, repository: "harklight-app", file, exercises: [], report_only: true });
+        legs.push({ leg: suite, suite, repository: "harklight-app", file, exercises: [], simulator: true, report_only: !paired });
       }
     }
     for (const l of legs) {
       let note = url ? `from ${url}` : null;
-      const runs_on = l.report_only ? "Hosted macOS runner" : "harklight-hosted runner";
+      const runs_on = l.simulator ? "Hosted macOS runner" : "harklight-hosted runner";
       const dir = `${work}/legs/${l.leg}`, src = `${work}/hosted/${l.file}`;
       fs.mkdirSync(`${dir}/result`, { recursive: true });
       let status = "error", result = null, suiteCommit = null;
@@ -134,7 +196,7 @@ merge() {
       if (fs.existsSync(src)) {
         try {
           const r = JSON.parse(fs.readFileSync(src));
-          if (l.report_only && (r.schema !== 1 || r.suite !== l.suite || !Array.isArray(r.operations) || typeof r.passed !== "boolean")) {
+          if (l.simulator && (r.schema !== 1 || r.suite !== l.suite || !Array.isArray(r.operations) || typeof r.passed !== "boolean")) {
             throw new Error("unexpected suite or result format");
           }
           fs.copyFileSync(src, `${dir}/result/result.json`);
@@ -142,7 +204,7 @@ merge() {
           status = r.passed === true ? "passed" : "failed";
           detail = status === "failed" ? "see result/result.json" : "";
           suiteCommit = r.suite_commit ?? null;
-          if (l.report_only) {
+          if (l.simulator) {
             const server = r.servers?.main;
             // Hosted resolves its fixture independently. Credit the tuple App only for an exact build match.
             if (r.versions?.app && r.versions.app === tuple.parts.app?.commit) l.exercises.push("app");
@@ -174,15 +236,21 @@ merge() {
     fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple));' "$work"
   # The public legs arrive as legs/leg-<name>/; the report finds each by its leg.json.
   local code=0
+  local summary=/dev/null
+  if [[ $mode == --prerelease ]]; then summary="$work/summary.md"; fi
   GITHUB_RUN_ID=$public_run GITHUB_REPOSITORY=$E2E GITHUB_SERVER_URL=https://github.com \
-    node "$here/report.mjs" "$work/tuple.json" "$work/legs" "$out" >/dev/null || code=$?
+    node "$here/report.mjs" "$work/tuple.json" "$work/legs" "$out" >"$summary" || code=$?
+  if [[ $mode == --prerelease ]]; then
+    cat "$summary"
+  else
+    echo "$out/e2e-report.json"
+  fi
   rm -rf "$work"
-  echo "$out/e2e-report.json"
   exit "$code"
 }
 
 case ${1:-} in
-  start) shift; start "$@" ;;
+  run|start) launch "$@" ;;
   merge) shift; merge "$@" ;;
   *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac

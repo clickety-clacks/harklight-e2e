@@ -36,6 +36,10 @@ on:
         description: "The Server tag Hosted production runs, for the Web's cell B (lib/full-run.sh fills it in)"
         required: false
         default: ""
+      baseline:
+        description: "Pinned default builds for a prerelease run (lib/full-run.sh fills these in)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -68,6 +72,7 @@ jobs:
           CHANGE: ${{ inputs.change }}
           FLAG: ${{ inputs.flag }}
           HOSTED_SERVER: ${{ inputs.hosted_server }}
+          BASELINE: ${{ inputs.baseline }}
           SERVER_ARCHIVE: ${{ inputs.server_archive }}
           ARCHIVE_ACCESS_ONLY: ${{ inputs.archive_access_only }}
           GITHUB_TOKEN: ${{ github.token }}
