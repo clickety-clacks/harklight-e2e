@@ -29,6 +29,33 @@ dispatch() {
     -F return_run_details=true "${args[@]}" --jq .workflow_run_id
 }
 
+wait_for_run() {
+  local repo=$1 run=$2 response retry remaining reset until_reset
+  while :; do
+    # A status request is enough here. The artifacts provide the job results.
+    if response=$(gh api --include "repos/$repo/actions/runs/$run" --jq .status); then
+      if [[ ${response##*$'\n'} == completed ]]; then return 0; fi
+      sleep 60
+      continue
+    fi
+
+    read -r retry remaining reset <<<"$(awk '
+      BEGIN { remaining = -1 }
+      tolower($1) == "retry-after:" { retry = $2 + 0 }
+      tolower($1) == "x-ratelimit-remaining:" { remaining = $2 + 0 }
+      tolower($1) == "x-ratelimit-reset:" { reset = $2 + 0 }
+      END { printf "%d %d %d\n", retry, remaining, reset }' <<<"$response")"
+    if (( remaining == 0 && reset > 0 )); then
+      until_reset=$((reset - $(date +%s) + 1))
+      if (( until_reset < 1 )); then until_reset=1; fi
+      if (( until_reset > retry )); then retry=$until_reset; fi
+    fi
+    if (( retry <= 0 )); then return 1; fi
+    echo "GitHub rate limit while waiting for $repo run $run. Resuming in $retry seconds." >&2
+    sleep "$retry"
+  done
+}
+
 hosted_production_tag() {
   # Production deploys from prod-N tags; the newest is the highest N.
   gh api "repos/$HOSTED/git/matching-refs/tags/prod-" \
@@ -140,8 +167,8 @@ launch() (
   fi
   if [[ $mode == run && $dispatch_only == false ]]; then
     # Watch to completion even when a workflow fails. The merged report supplies the verdict.
-    gh run watch "$public_run" -R "$E2E" >/dev/null
-    gh run watch "$hosted_run" -R "$HOSTED" >/dev/null
+    wait_for_run "$E2E" "$public_run"
+    wait_for_run "$HOSTED" "$hosted_run"
     merge "$public_run" "$hosted_run" "$out" --prerelease
   else
     node -e 'const [p, h, s] = process.argv.slice(1); console.log(JSON.stringify({ public_run: Number(p), hosted_run: h === "null" ? null : Number(h), hosted_server: s || null }))' \
