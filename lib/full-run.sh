@@ -2,7 +2,8 @@
 # Start a public run and Hosted's private leg with your authenticated GitHub CLI.
 #
 #   lib/full-run.sh run [--candidate <part=build,...>] [--select full] [--out <dir>] [--change X] [--flag F] [--dispatch-only]
-#       Runs all Hosted journeys, including iPhone and iPad, plus the public Linux and App library suites.
+#       Runs all Hosted journeys, including agent-first signup in both signup modes,
+#       iPhone and iPad, plus the public Linux and App library suites.
 #       App release owners use --select full for the standalone public iPhone and iPad suites and their version cells.
 #       Waits for both runs, prints their links and the summary, and exits with the merged verdict.
 #       Writes e2e-report.json and summary.md to the output directory (default: report).

@@ -65,7 +65,7 @@ public TestFlight App. Agent, Tightbeam and pack default to their current releas
 `--candidate part=build[,part=build...]` to override any part. Repeat the option to supply more
 overrides. `--change` and `--flag` label the run in the report.
 
-By default the command runs all Hosted journeys, including iPhone and iPad, alongside the public
+By default the command runs all Hosted journeys, including agent-first signup (no-card and card checkout), iPhone and iPad, alongside the public
 Linux suites, the App library suite, and their applicable compatibility and upgrade cells.
 App release owners use `--select full` to also run the standalone public iPhone and iPad suites
 and their version cells.
@@ -157,3 +157,22 @@ What a run does:
 
 The report job ends red when the run did not pass. Nothing else depends on it: these workflows are not
 required checks anywhere.
+
+### Agent-first signup coverage
+
+Hosted's customer journeys run the real Agent with `setup --hosted <site> --new-account`,
+create a new account from its printed link, and require the web inbox to open without
+Connect your agents or a separate Connect click. They send a first message through
+the enrolled Agent and check its text and connection name in the inbox. Both normal
+signup modes run: no card and card checkout with terms. The existing signup-first
+and explicit Agent Connect journeys still run alongside them.
+
+For a coordinated candidate before release, pass both source heads:
+
+```sh
+lib/full-run.sh run --candidate hosted=<hosted-ref>,agent=<agent-ref> --out report
+```
+
+The Hosted journeys live in `e2e/journeys/h06-signup-trials.spec.ts` in the private
+Hosted repository and are selected by `hosted-onboarding` or `enroll` as well as
+the full prerelease run.
