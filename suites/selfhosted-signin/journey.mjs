@@ -46,7 +46,7 @@ try {
   await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
   const deadline = Date.now() + 60000;
   while (true) {
-    try { await page.goto(origin + '/sign-in'); break; }
+    try { await page.goto(origin); break; }
     catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
   }
   await page.getByRole('heading', { name: 'Create your Harklight account', exact: true }).waitFor();
