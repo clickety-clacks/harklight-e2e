@@ -66,8 +66,9 @@ public TestFlight App. Agent, Tightbeam and pack default to their current releas
 overrides. `--change` and `--flag` label the run in the report.
 
 By default the command runs all Hosted journeys, including iPhone and iPad, alongside the public
-Linux suites and the App library suite. App release owners use `--select full` to add the
-standalone public iPhone and iPad suites and the applicable compatibility and upgrade cells.
+Linux suites, the App library suite, and their applicable compatibility and upgrade cells.
+App release owners use `--select full` to also run the standalone public iPhone and iPad suites
+and their version cells.
 Both modes wait for both workflows even if one fails. The command prints both run links and the merged summary, writes
 `e2e-report.json` and `summary.md` to `--out` (default `report`), and exits 0 for a pass or 1 for a fail.
 
@@ -84,7 +85,7 @@ gh workflow run e2e.yml -R clickety-clacks/harklight-e2e -f candidate=server=v0.
 | Input | Meaning |
 |---|---|
 | `candidate` | The builds under test, as `part=build` pairs separated by commas. Server, Agent, Tightbeam and pack take a release or pre-release tag (`current` and `previous` also work). The Server and the Agent also take a commit or branch, which the run builds itself: the Server once with its own `scripts/build-package.sh` (every Linux leg uses that file), the Agent as its release workflow packages it, for each platform a leg uses. Web and the app take a commit or branch. Every part not named is its current release |
-| `select` | `full`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md). `full` also runs the version cells B and C of every part under test ([C2](contracts/C2-entry-point.md#version-cells)); `all` runs every area in cell A only. In a targeted selection, `suite:<name>` runs that suite whole (`suite:ios-iphone` also asks for its simulator journeys) |
+| `select` | `full`, `prerelease`, `all`, or a comma-separated list of [areas](contracts/C3-areas.md). `full` also runs the version cells B and C of every part under test ([C2](contracts/C2-entry-point.md#version-cells)). `prerelease` omits the standalone iPhone and iPad legs from that matrix. `all` runs every area in cell A only. In a targeted selection, `suite:<name>` runs that suite whole (`suite:ios-iphone` also asks for its simulator journeys) |
 | `change`, `flag` | The pull request, commit range or feature flag the run is for; recorded in the report |
 
 **Background runs.** `watch.yml` runs every hour. For each of the Server, Agent, Web and app whose `main`

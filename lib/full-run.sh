@@ -3,7 +3,7 @@
 #
 #   lib/full-run.sh run [--candidate <part=build,...>] [--select full] [--out <dir>] [--change X] [--flag F] [--dispatch-only]
 #       Runs all Hosted journeys, including iPhone and iPad, plus the public Linux and App library suites.
-#       App release owners use --select full for standalone public iPhone and iPad suites and compatibility cells.
+#       App release owners use --select full for the standalone public iPhone and iPad suites and their version cells.
 #       Waits for both runs, prints their links and the summary, and exits with the merged verdict.
 #       Writes e2e-report.json and summary.md to the output directory (default: report).
 #       With --dispatch-only, prints the same run IDs as start and returns after dispatch.
@@ -96,15 +96,7 @@ launch() (
   local hosted_tag hosted_server baseline=""
   if [[ $mode == run ]]; then
     case $select in
-      "")
-        select=$(TUPLE_MODULE="$here/tuple.mjs" node --input-type=module -e '
-          import { pathToFileURL } from "node:url";
-          const { LEGS } = await import(pathToFileURL(process.env.TUPLE_MODULE));
-          const suites = new Set(LEGS.map(leg => leg.suite));
-          suites.delete("ios-iphone");
-          suites.delete("ios-ipad");
-          console.log([...suites].map(suite => "suite:" + suite).join(","));')
-        ;;
+      "") select=prerelease ;;
       full) ;;
       *) echo "run --select accepts full" >&2; return 2 ;;
     esac
