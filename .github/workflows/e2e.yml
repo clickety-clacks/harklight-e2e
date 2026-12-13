@@ -13,7 +13,7 @@ on:
         required: false
         default: ""
       select:
-        description: "full, all, or comma-separated areas (chat,files); suite:<name> runs that suite whole (suite:ios-iphone also asks for its simulator journeys)"
+        description: "full, prerelease (full without standalone iPhone/iPad), all, or comma-separated areas and suite:<name> entries"
         required: false
         default: full
       change:

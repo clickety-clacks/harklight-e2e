@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Start a public run and Hosted's private leg with your authenticated GitHub CLI.
 #
-#   lib/full-run.sh run [--candidate <part=build,...>] [--out <dir>] [--change X] [--flag F] [--dispatch-only]
-#       Runs the full suite at the production defaults, with Hosted's iPhone and iPad journeys.
+#   lib/full-run.sh run [--candidate <part=build,...>] [--select full] [--out <dir>] [--change X] [--flag F] [--dispatch-only]
+#       Runs all Hosted journeys, including iPhone and iPad, plus the public Linux and App library suites.
+#       App release owners use --select full for the standalone public iPhone and iPad suites and their version cells.
 #       Waits for both runs, prints their links and the summary, and exits with the merged verdict.
 #       Writes e2e-report.json and summary.md to the output directory (default: report).
 #       With --dispatch-only, prints the same run IDs as start and returns after dispatch.
@@ -76,22 +77,29 @@ hosted_production_server() {
 }
 
 launch() (
-  local mode=$1 candidate="" select=full change="" flag="" out=report dispatch_only=false
+  local mode=$1 candidate="" select="" change="" flag="" out=report dispatch_only=false
+  if [[ $mode == start ]]; then select=full; fi
   shift
   while (($#)); do
     case "$mode:$1" in
       *:--candidate) candidate="${candidate:+$candidate,}$2"; shift 2 ;;
       *:--change) change=$2; shift 2 ;;
       *:--flag) flag=$2; shift 2 ;;
-      start:--select) select=$2; shift 2 ;;
+      *:--select) select=$2; shift 2 ;;
       run:--out) out=$2; shift 2 ;;
       run:--dispatch-only) dispatch_only=true; shift ;;
+      run:--help|run:-h) usage; return 0 ;;
       *) echo "unknown option $1" >&2; exit 2 ;;
     esac
   done
 
   local hosted_tag hosted_server baseline=""
   if [[ $mode == run ]]; then
+    case $select in
+      "") select=prerelease ;;
+      full) ;;
+      *) echo "run --select accepts full" >&2; return 2 ;;
+    esac
     hosted_tag=$(hosted_production_tag)
     hosted_server=$(hosted_production_server "$hosted_tag")
     if [[ -z $hosted_server ]]; then
@@ -148,17 +156,21 @@ launch() (
   echo "Public run: https://github.com/$E2E/actions/runs/$public_run" >&2
 
   local suite_select
-  suite_select=$(node -e 'process.stdout.write(require(process.argv[1]).suite_select)' "$tuple/tuple.json")
+  if [[ $mode == run ]]; then
+    suite_select=all
+  else
+    suite_select=$(node -e 'process.stdout.write(require(process.argv[1]).suite_select)' "$tuple/tuple.json")
+  fi
   if [[ $suite_select == all || $suite_select =~ (^|,)[[:space:]]*hosted- ]]; then
     local inputs hosted_ref ref
     inputs=$(node -e '
-      const [file, mode] = process.argv.slice(1);
+      const [file, mode, select] = process.argv.slice(1);
       const t = require(file), p = t.parts;
       const web = p.web.source === "bundled" ? "bundled" : p.web.commit;
       const inputs = ["server=" + (p.server.tag ?? p.server.commit), "agent=" + (p.agent.tag ?? p.agent.commit),
-        "web=" + web, "select=" + t.suite_select];
+        "web=" + web, "select=" + select];
       if (mode === "run") inputs.push("hosted_ref=" + p.hosted.ref, "hosted_ios_app=" + p.app.commit, "customer_journeys=true");
-      console.log(inputs.join("\n"));' "$tuple/tuple.json" "$mode")
+      console.log(inputs.join("\n"));' "$tuple/tuple.json" "$mode" "$suite_select")
     local args=()
     while IFS= read -r line; do args+=("$line"); done <<<"$inputs"
     # The prerelease workflow on main can check out the exact Hosted build for both fixtures.
@@ -197,14 +209,14 @@ merge() {
   HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status MERGE_MODE=$mode node -e '
     const fs = require("fs"), e = process.env, [work] = process.argv.slice(1);
     const tuple = JSON.parse(fs.readFileSync(`${work}/tuple/tuple.json`));
-    const hostedSelected = tuple.suite_select === "all" || tuple.suite_select.split(",").some(a => a.trim().startsWith("hosted-"));
+    const paired = e.MERGE_MODE === "--prerelease";
+    const hostedSelected = paired || tuple.suite_select === "all" || tuple.suite_select.split(",").some(a => a.trim().startsWith("hosted-"));
     if (e.HOSTED_RUN === "-" && !hostedSelected) { fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple)); process.exit(0); }
     const url = e.HOSTED_RUN === "-" ? null : `https://github.com/clickety-clacks/harklight-hosted/actions/runs/${e.HOSTED_RUN}`;
     const legs = [
       { leg: "hosted", suite: "hosted", repository: "harklight-hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
       { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
     ];
-    const paired = e.MERGE_MODE === "--prerelease";
     const iosSelected = paired || tuple.suite_select === "all" ||
       ((hostedSelected || url) && tuple.suite_select.split(",").some(area => area.trim() === "enroll"));
     for (const suite of ["hosted-ios-iphone", "hosted-ios-ipad"]) {
@@ -282,8 +294,13 @@ merge() {
   exit "$code"
 }
 
+usage() {
+  sed -n '2,/^set -e/{ /^set -e/d; s/^# \{0,1\}//; p; }' "$0"
+}
+
 case ${1:-} in
   run|start) launch "$@" ;;
   merge) shift; merge "$@" ;;
-  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+  --help|-h) usage ;;
+  *) usage >&2; exit 2 ;;
 esac
