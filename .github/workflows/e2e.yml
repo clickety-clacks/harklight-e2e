@@ -112,6 +112,14 @@ jobs:
             const p = [{ platform: "linux-x86_64", runs_on: "ubuntu-24.04" }, { platform: "macos-arm64", runs_on: "xcode-27" }];
             const uses = runner => t.legs.some(l => l.runs_on.startsWith(runner) && !l.overrides?.agent);
             process.stdout.write(JSON.stringify(p.filter(x => uses(x.runs_on.startsWith("xcode") ? "xcode" : "ubuntu"))))')" >> "$GITHUB_OUTPUT"
+          # The signup job runs separately before the matrices; include its evidence in
+          # the standard tuple so paired prerelease merges count its result too.
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const file = "tuple/tuple.json", t = JSON.parse(fs.readFileSync(file));
+            const selected = ["full", "prerelease", "all"].includes(process.env.SELECT) || process.env.SELECT.split(",").some(a => ["enroll", "install"].includes(a));
+            if (selected) t.legs.push({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", exercises: ["server", "web"], cell: "A"});
+            fs.writeFileSync(file, JSON.stringify(t, null, 2));'
           cat tuple/tuple.json
       - uses: actions/upload-artifact@v4
         with:
@@ -164,6 +172,55 @@ jobs:
           name: linux-server
           path: linux-server/harklight-server-*-linux-x86_64.tar.gz
 
+  # Signup/sign-in runs first, before the client suites, for every release run.
+  selfhosted-signin:
+    needs: [resolve, linux-server]
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && (inputs.select == 'full' || inputs.select == 'prerelease' || inputs.select == 'all' || contains(inputs.select, 'enroll') || contains(inputs.select, 'install')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuple
+          path: tuple
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.server_source == 'commit'
+        with:
+          name: linux-server
+          path: linux-server
+      - name: Fresh self-hosted owner signup and returning sign-in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p selfhosted-signin
+          if [[ '${{ needs.resolve.outputs.server_source }}' == commit ]]; then
+            package=$(find "$PWD/linux-server" -name 'harklight-server-*.tar.gz' -print -quit)
+          else
+            tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')
+            package=$(lib/fetch.sh server "$tag" "$PWD/linux-server" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)')
+          fi
+          cd suites/selfhosted-signin
+          npm ci
+          npx playwright install --with-deps chromium
+          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin"
+      - name: Record signup leg
+        if: always()
+        run: |
+          mkdir -p selfhosted-signin
+          node -e '
+            const fs = require("fs"), dir = "selfhosted-signin";
+            const exists = fs.existsSync(`${dir}/result.json`);
+            const result = exists ? JSON.parse(fs.readFileSync(`${dir}/result.json`)) : null;
+            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status: result?.passed ? "passed" : "failed", detail: result?.operations?.[0]?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null}));'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leg-selfhosted-signin
+          path: selfhosted-signin
+
   # An Agent candidate given as a commit, built once per platform the way its release workflow builds it.
   agent-build:
     needs: resolve
@@ -194,7 +251,7 @@ jobs:
           path: harklight-agent-${{ matrix.platform }}.tar.gz
 
   leg:
-    needs: [resolve, linux-server, agent-build]
+    needs: [resolve, linux-server, agent-build, selfhosted-signin]
     if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.legs != '[]' }}
     strategy:
       fail-fast: false
@@ -290,7 +347,7 @@ jobs:
   # Every Mac leg of the run in one Mac job, one after another, so a run takes one of the organisation's few
   # concurrent macOS runners instead of one per leg. A failing leg reports and the next one runs.
   mac:
-    needs: [resolve, mac-server, agent-build]
+    needs: [resolve, mac-server, agent-build, selfhosted-signin]
     if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mac_legs != '[]' }}
     name: "mac legs"
     runs-on: xcode-27
@@ -372,7 +429,7 @@ jobs:
           path: legs
 
   report:
-    needs: [resolve, leg, mac]
+    needs: [resolve, leg, mac, selfhosted-signin]
     if: always() && !inputs.archive_access_only && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     steps:
@@ -407,4 +464,7 @@ jobs:
       - name: Result
         env:
           STATUS: ${{ steps.merge.outputs.status }}
-        run: exit "$STATUS"
+          SIGNIN: ${{ needs.selfhosted-signin.result }}
+        run: |
+          [[ "$SIGNIN" == success || "$SIGNIN" == skipped ]] || exit 1
+          exit "$STATUS"

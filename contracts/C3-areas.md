@@ -6,7 +6,7 @@ exactly these names. The machine-readable copy is [`areas.json`](areas.json); th
 
 | Area | What it covers |
 |---|---|
-| `enroll` | Enrolling people, devices and agent senders; owner approval; invitations; sign-in links and codes; revocation |
+| `enroll` | Self-hosted owner account creation and passkey sign-in; enrolling people, devices and agent senders; owner approval; invitations; sign-in links and codes; revocation |
 | `send` | An agent sending messages: FYI, request, choices, written reply, sender grants |
 | `answer` | A person answering a request: choices, written replies, answer forms; the agent receiving the answer and recording its result |
 | `chat` | Chat on a message, in both directions; the chat window and its closing |
