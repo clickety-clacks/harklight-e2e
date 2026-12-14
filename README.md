@@ -188,6 +188,9 @@ signs out, sees normal sign-in, and signs in again with the passkey. It also
 checks that both create endpoints refuse a claimed owner. No owner sign-in code
 is used. The `leg-selfhosted-signin` artifact retains the journey result and Server
 log; its result is counted in the standard report and paired prerelease verdict.
+For published Server releases older than v0.2.74, the report lists SH-01 as
+inapplicable. The other signup and sign-in journeys still run, and Server
+commit builds still have to pass SH-01 even if their version has yet to be bumped.
 
 To run just the journey against a local package:
 
