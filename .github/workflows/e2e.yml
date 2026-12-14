@@ -196,16 +196,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p selfhosted-signin
+          release_tag=
           if [[ '${{ needs.resolve.outputs.server_source }}' == commit ]]; then
             package=$(find "$PWD/linux-server" -name 'harklight-server-*.tar.gz' -print -quit)
           else
             tag=$(node -e 'process.stdout.write(require("./tuple/tuple.json").parts.server.tag)')
             package=$(lib/fetch.sh server "$tag" "$PWD/linux-server" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)')
+            if [[ '${{ needs.resolve.outputs.server_source }}' == release ]]; then
+              release_tag=$tag
+            fi
           fi
           cd suites/selfhosted-signin
           npm ci
           npx playwright install --with-deps chromium
-          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin"
+          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin" "$release_tag"
       - name: Record signup leg
         if: always()
         run: |
@@ -214,7 +218,9 @@ jobs:
             const fs = require("fs"), dir = "selfhosted-signin";
             const exists = fs.existsSync(`${dir}/result.json`);
             const result = exists ? JSON.parse(fs.readFileSync(`${dir}/result.json`)) : null;
-            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status: result?.passed ? "passed" : "failed", detail: result?.operations?.[0]?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null}));'
+            const journey = result?.operations?.[0];
+            const status = journey?.status === "not_run" ? "not_run" : result?.passed ? "passed" : "failed";
+            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status, detail: journey?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null}));'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

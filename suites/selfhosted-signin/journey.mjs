@@ -6,24 +6,35 @@ import { join, resolve } from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 
-const [archive, out] = process.argv.slice(2);
+const [archive, out, releaseTag] = process.argv.slice(2);
 const root = mkdtempSync(join(tmpdir(), 'harklight-owner-'));
 const freePort = () => new Promise(done => {
   const server = net.createServer();
   server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(() => done(port)); });
 });
-const port = await freePort();
-const origin = `https://localhost:${port}`;
 const state = join(root, 'state');
 let server, browser;
 const started = new Date().toISOString();
 const result = { schema: 1, suite: 'selfhosted-signin', suite_commit: null, select: ['enroll', 'install'], versions: {}, servers: {}, started_at: started, finished_at: null, operations: [], passed: false };
 const row = { name: 'SH-01 Fresh bootstrap, create owner passkey, sign out and sign in', areas: ['enroll', 'install'], status: 'fail', detail: '', duration_ms: null, evidence: null, stands_in: [] };
 let log = '';
-try {
+
+async function runJourney() {
   execFileSync('tar', ['-xzf', resolve(archive), '-C', root]);
   const pkg = join(root, readdirSync(root).find(name => name.startsWith('harklight-server-')));
-  result.servers.main = { build_info: readFileSync(join(pkg, 'BUILD_INFO'), 'utf8') };
+  const buildInfo = readFileSync(join(pkg, 'BUILD_INFO'), 'utf8');
+  result.servers.main = { build_info: buildInfo };
+  const version = /^version=(0\.(\d+)\.(\d+))$/m.exec(buildInfo);
+  // The first published release with web account creation is 0.2.74.
+  // Commit builds can include it while still carrying older release metadata.
+  if (version && releaseTag === `v${version[1]}` &&
+      (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 74))) {
+    row.status = 'not_run';
+    row.detail = `Inapplicable: Server ${releaseTag} predates self-hosted web owner account creation (v0.2.74).`;
+    return;
+  }
+
+  const origin = `https://localhost:${await freePort()}`;
   // Use only the package's bootstrap, including its generated web settings.
   execFileSync(join(pkg, 'bin/harklight-bootstrap'), [state, 'localhost', origin], { stdio: 'pipe' });
   const settings = readFileSync(join(state, 'server.env'), 'utf8');
@@ -81,6 +92,10 @@ try {
   await page.waitForURL('**/inbox');
   row.status = 'pass'; row.detail = 'Packaged bootstrap enabled web sign-in; owner created and reused a passkey; claimed creation endpoints refused.';
   result.passed = true;
+}
+
+try {
+  await runJourney();
 } catch (error) {
   row.detail = error.stack;
 } finally {
@@ -96,4 +111,4 @@ try {
   rmSync(root, {recursive:true, force:true});
 }
 console.log(row.status + ': ' + row.detail);
-process.exit(result.passed ? 0 : 1);
+process.exit(row.status === 'fail' ? 1 : 0);
