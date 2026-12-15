@@ -12,6 +12,9 @@ gh workflow run performance.yml -R clickety-clacks/harklight-e2e \
 The workflow summary and the `performance-report` artifact contain counts and p50, p95 and
 p99 of each metric and the source revisions tested. The workflow has its own status and
 artifacts, outside PR and release E2E. It measures performance without pass thresholds.
+One hosted Mac runs iPhone and iPad in order, with a separate simulator, fixture state and
+artifact for each. Performance runs share a concurrency group. A new request can replace a
+pending run while the active run continues.
 Use matching fixture settings, runner or simulator models and units when comparing runs.
 Percentiles use nearest rank. With few observations, p95 and p99 can both be the maximum.
 

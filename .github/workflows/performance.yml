@@ -21,6 +21,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: harklight-e2e-performance
+  cancel-in-progress: false
+
 jobs:
   resolve:
     runs-on: ubuntu-24.04
@@ -93,12 +97,10 @@ jobs:
 
   app:
     needs: resolve
-    strategy:
-      fail-fast: false
-      matrix:
-        device: [iphone, ipad]
-      max-parallel: 1
     runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      PERF_SERVER_DIR: ${{ github.workspace }}/server-src
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,13 +135,11 @@ jobs:
           brew install coreutils openssl@3 xcodegen
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-      - name: Run simulator adapter
+      - name: Prepare simulator fixture package and Agent
+        id: simulator_fixture
         env:
           PERF_AGENT_TAG: ${{ needs.resolve.outputs.agent }}
-          PERF_DEVICE: ${{ matrix.device }}
-          PERF_SERVER_DIR: ${{ github.workspace }}/server-src
         run: |
-          mkdir -p perf-output
           agent_dir="$RUNNER_TEMP/perf-agent"
           agent_release=$(lib/fetch.sh agent "$PERF_AGENT_TAG" "$agent_dir" macos-arm64)
           archive=$(jq -r .file <<< "$agent_release")
@@ -147,15 +147,36 @@ jobs:
           tar -xf "$archive" -C "$agent_dir"
           HARKLIGHT_E2E_AGENT=$(find "$agent_dir" -type f -name harklight-agent -perm -100 | head -1)
           test -x "$HARKLIGHT_E2E_AGENT"
-          export HARKLIGHT_E2E_AGENT
-          python3 perf/runner.py run --source app-src --suite "app-$PERF_DEVICE" \
-            --dependency server "$PERF_SERVER_DIR" --revision agent "$PERF_AGENT_TAG ($sha)" \
-            --out perf-output
+          package="$RUNNER_TEMP/perf-server-package"
+          lib/build-server-macos.sh "$PERF_SERVER_DIR" "$package"
+          echo "HARKLIGHT_E2E_AGENT=$HARKLIGHT_E2E_AGENT" >> "$GITHUB_ENV"
+          echo "PERF_AGENT_REVISION=$PERF_AGENT_TAG ($sha)" >> "$GITHUB_ENV"
+          echo "HARKLIGHT_E2E_SERVER_PACKAGE=$package" >> "$GITHUB_ENV"
+      - name: Run iPhone adapter
+        env:
+          PERF_DEVICE: iphone
+        run: |
+          python3 perf/runner.py run --source app-src --suite app-iphone \
+            --dependency server "$PERF_SERVER_DIR" --revision agent "$PERF_AGENT_REVISION" \
+            --out perf-output/iphone
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.simulator_fixture.outcome == 'success'
         with:
-          name: perf-app-${{ matrix.device }}
-          path: perf-output/
+          name: perf-app-iphone
+          path: perf-output/iphone/
+      - name: Run iPad adapter
+        if: "!cancelled() && steps.simulator_fixture.outcome == 'success'"
+        env:
+          PERF_DEVICE: ipad
+        run: |
+          python3 perf/runner.py run --source app-src --suite app-ipad \
+            --dependency server "$PERF_SERVER_DIR" --revision agent "$PERF_AGENT_REVISION" \
+            --out perf-output/ipad
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.simulator_fixture.outcome == 'success'
+        with:
+          name: perf-app-ipad
+          path: perf-output/ipad/
 
   report:
     needs: [app, server]
