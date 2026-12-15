@@ -62,7 +62,10 @@ and individual suite artifacts in the CI run.
 
 ## Comparing runs
 
-Pass an earlier `report.json` with `--baseline` to see changes in p50, p95 and p99.
+When dispatching the workflow, set `baseline_run_id` to the ID from an earlier
+performance run's URL. The workflow reads that run's `performance-report` artifact
+and includes changes in p50, p95 and p99. For local reports, pass an earlier
+`report.json` with `--baseline`.
 Choose a baseline with the same fixture settings and an equivalent runner or simulator.
 The comparison matches successful suites by name and OS/architecture, then matches
 each journey, metric and unit. It records the baseline revisions and signed changes
