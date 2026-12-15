@@ -1,8 +1,8 @@
 # Instrumented E2E performance
 
-The [E2E performance workflow](../.github/workflows/performance.yml) runs nightly against the
-current App and Server main commits. Dispatch it manually to choose an App or Server branch,
-tag or SHA and to enable Server profiling.
+The [E2E performance workflow](../.github/workflows/performance.yml) supports manual runs
+against an App or Server branch, tag or SHA, with optional Server profiling. During validation,
+select the exact App and Server commits that contain their performance adapters.
 
 ```sh
 gh workflow run performance.yml -R clickety-clacks/harklight-e2e \

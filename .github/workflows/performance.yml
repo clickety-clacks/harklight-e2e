@@ -1,8 +1,6 @@
 name: E2E performance
 
 on:
-  schedule:
-    - cron: "43 8 * * *"
   workflow_dispatch:
     inputs:
       app_ref:
