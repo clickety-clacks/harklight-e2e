@@ -1,8 +1,8 @@
 # Instrumented E2E performance
 
-The [E2E performance workflow](../.github/workflows/performance.yml) supports manual runs
-against an App or Server branch, tag or SHA, with optional Server profiling. During validation,
-select the exact App and Server commits that contain their performance adapters.
+The [E2E performance workflow](../.github/workflows/performance.yml) runs nightly against
+the App and Server main commits. Dispatch it manually to choose an App or Server branch,
+tag or SHA and to enable Server profiling.
 
 ```sh
 gh workflow run performance.yml -R clickety-clacks/harklight-e2e \
@@ -62,7 +62,10 @@ and individual suite artifacts in the CI run.
 
 ## Comparing runs
 
-Pass an earlier `report.json` with `--baseline` to see changes in p50, p95 and p99.
+When dispatching the workflow, set `baseline_run_id` to the ID from an earlier
+performance run's URL. The workflow reads that run's `performance-report` artifact
+and includes changes in p50, p95 and p99. For local reports, pass an earlier
+`report.json` with `--baseline`.
 Choose a baseline with the same fixture settings and an equivalent runner or simulator.
 The comparison matches successful suites by name and OS/architecture, then matches
 each journey, metric and unit. It records the baseline revisions and signed changes

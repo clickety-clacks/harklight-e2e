@@ -1,6 +1,8 @@
 name: E2E performance
 
 on:
+  schedule:
+    - cron: "43 8 * * *"
   workflow_dispatch:
     inputs:
       app_ref:
@@ -15,6 +17,9 @@ on:
         description: Capture the optional Server profile
         default: false
         type: boolean
+      baseline_run_id:
+        description: Earlier performance workflow run ID for comparison
+        type: string
 
 permissions:
   contents: read
@@ -26,6 +31,7 @@ concurrency:
 jobs:
   resolve:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       app: ${{ steps.revisions.outputs.app }}
       server: ${{ steps.revisions.outputs.server }}
@@ -62,6 +68,7 @@ jobs:
   server:
     needs: resolve
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,7 +103,7 @@ jobs:
   app:
     needs: resolve
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       PERF_SERVER_DIR: ${{ github.workspace }}/server-src
     steps:
@@ -180,6 +187,10 @@ jobs:
     needs: [app, server]
     if: always() && !cancelled()
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -188,10 +199,23 @@ jobs:
         with:
           pattern: perf-*
           path: results/
+      - name: Download comparison report
+        if: "!cancelled() && inputs.baseline_run_id != ''"
+        uses: actions/download-artifact@v4
+        with:
+          name: performance-report
+          path: baseline/
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ github.token }}
       - name: Summarize suites
         if: always() && !cancelled()
         run: |
-          python3 perf/runner.py report --results results --out report perf-server perf-app-iphone perf-app-ipad
+          baseline_args=()
+          if [[ -f baseline/report.json ]]; then
+            baseline_args=(--baseline baseline/report.json)
+          fi
+          python3 perf/runner.py report --results results --out report \
+            "${baseline_args[@]}" perf-server perf-app-iphone perf-app-ipad
           cat report/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
