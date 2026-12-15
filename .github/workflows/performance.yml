@@ -1,0 +1,179 @@
+name: E2E performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: App branch, tag or commit
+        default: main
+        type: string
+      server_ref:
+        description: Server branch, tag or commit
+        default: main
+        type: string
+      server_profile:
+        description: Capture the optional Server profile
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      app: ${{ steps.revisions.outputs.app }}
+      server: ${{ steps.revisions.outputs.server }}
+      agent: ${{ steps.revisions.outputs.agent }}
+      otp: ${{ steps.toolchain.outputs.otp }}
+      elixir: ${{ steps.toolchain.outputs.elixir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-app
+          ref: ${{ inputs.app_ref || 'main' }}
+          path: app-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ inputs.server_ref || 'main' }}
+          path: server-src
+          persist-credentials: false
+      - id: revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "app=$(git -C app-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "server=$(git -C server-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          agent=$(gh api repos/clickety-clacks/harklight-agent/releases/latest --jq .tag_name)
+          echo "agent=$agent" >> "$GITHUB_OUTPUT"
+      - id: toolchain
+        run: |
+          ci=server-src/.github/workflows/server-ci.yml
+          echo "otp=$(sed -nE "s/^[[:space:]]+otp-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+          echo "elixir=$(sed -nE "s/^[[:space:]]+elixir-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+
+  server:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ needs.resolve.outputs.server }}
+          path: server-src
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ needs.resolve.outputs.otp }}
+          elixir-version: ${{ needs.resolve.outputs.elixir }}
+          version-type: strict
+      - name: Prepare Server dependencies
+        working-directory: server-src
+        run: |
+          mix local.hex --force --if-missing
+          mix local.rebar --force --if-missing
+          mix deps.get
+      - name: Run Server adapter
+        env:
+          PERF_PROFILE: ${{ inputs.server_profile && '1' || '0' }}
+        run: python3 perf/runner.py run --source server-src --suite server --out perf-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-server
+          path: perf-output/
+
+  app:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iphone, ipad]
+      max-parallel: 1
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-app
+          ref: ${{ needs.resolve.outputs.app }}
+          path: app-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ needs.resolve.outputs.server }}
+          path: server-src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: erlef/setup-beam@v1
+        env:
+          ImageOS: macos26
+        with:
+          otp-version: ${{ needs.resolve.outputs.otp }}
+          elixir-version: ${{ needs.resolve.outputs.elixir }}
+          version-type: strict
+      - name: Fixture tools
+        run: |
+          brew install coreutils openssl@3 xcodegen
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Run simulator adapter
+        env:
+          PERF_AGENT_TAG: ${{ needs.resolve.outputs.agent }}
+          PERF_DEVICE: ${{ matrix.device }}
+          PERF_SERVER_DIR: ${{ github.workspace }}/server-src
+        run: |
+          mkdir -p perf-output
+          agent_dir="$RUNNER_TEMP/perf-agent"
+          agent_release=$(lib/fetch.sh agent "$PERF_AGENT_TAG" "$agent_dir" macos-arm64)
+          archive=$(jq -r .file <<< "$agent_release")
+          sha=$(jq -r .sha256 <<< "$agent_release")
+          tar -xf "$archive" -C "$agent_dir"
+          HARKLIGHT_E2E_AGENT=$(find "$agent_dir" -type f -name harklight-agent -perm -100 | head -1)
+          test -x "$HARKLIGHT_E2E_AGENT"
+          export HARKLIGHT_E2E_AGENT
+          python3 perf/runner.py run --source app-src --suite "app-$PERF_DEVICE" \
+            --dependency server "$PERF_SERVER_DIR" --revision agent "$PERF_AGENT_TAG ($sha)" \
+            --out perf-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-app-${{ matrix.device }}
+          path: perf-output/
+
+  report:
+    needs: [app, server]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: perf-*
+          path: results/
+      - name: Summarize suites
+        if: always() && !cancelled()
+        run: |
+          python3 perf/runner.py report --results results --out report perf-server perf-app-iphone perf-app-ipad
+          cat report/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
+        with:
+          name: performance-report
+          path: report/
