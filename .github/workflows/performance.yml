@@ -31,6 +31,7 @@ concurrency:
 jobs:
   resolve:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       app: ${{ steps.revisions.outputs.app }}
       server: ${{ steps.revisions.outputs.server }}
@@ -67,6 +68,7 @@ jobs:
   server:
     needs: resolve
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -185,6 +187,7 @@ jobs:
     needs: [app, server]
     if: always() && !cancelled()
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read
