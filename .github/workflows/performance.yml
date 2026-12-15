@@ -27,6 +27,8 @@ jobs:
     outputs:
       app: ${{ steps.revisions.outputs.app }}
       server: ${{ steps.revisions.outputs.server }}
+      otp: ${{ steps.toolchain.outputs.otp }}
+      elixir: ${{ steps.toolchain.outputs.elixir }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +46,11 @@ jobs:
         run: |
           echo "app=$(git -C app-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "server=$(git -C server-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: toolchain
+        run: |
+          ci=server-src/.github/workflows/server-ci.yml
+          echo "otp=$(sed -nE "s/^[[:space:]]+otp-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
+          echo "elixir=$(sed -nE "s/^[[:space:]]+elixir-version:[[:space:]]*['\"]?([^'\"[:space:]]+).*/\1/p" "$ci" | head -1)" >> "$GITHUB_OUTPUT"
 
   server:
     needs: resolve
@@ -58,6 +65,11 @@ jobs:
           ref: ${{ needs.resolve.outputs.server }}
           path: server-src
           persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ needs.resolve.outputs.otp }}
+          elixir-version: ${{ needs.resolve.outputs.elixir }}
+          version-type: strict
       - name: Run Server adapter
         env:
           PERF_PROFILE: ${{ inputs.server_profile && '1' || '0' }}
@@ -92,6 +104,19 @@ jobs:
           ref: ${{ needs.resolve.outputs.server }}
           path: server-src
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: erlef/setup-beam@v1
+        env:
+          ImageOS: macos26
+        with:
+          otp-version: ${{ needs.resolve.outputs.otp }}
+          elixir-version: ${{ needs.resolve.outputs.elixir }}
+          version-type: strict
       - name: Fixture tools
         run: |
           brew install coreutils openssl@3 xcodegen
