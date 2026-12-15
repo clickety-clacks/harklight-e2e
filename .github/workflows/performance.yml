@@ -27,6 +27,7 @@ jobs:
     outputs:
       app: ${{ steps.revisions.outputs.app }}
       server: ${{ steps.revisions.outputs.server }}
+      agent: ${{ steps.revisions.outputs.agent }}
       otp: ${{ steps.toolchain.outputs.otp }}
       elixir: ${{ steps.toolchain.outputs.elixir }}
     steps:
@@ -43,9 +44,13 @@ jobs:
           path: server-src
           persist-credentials: false
       - id: revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "app=$(git -C app-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "server=$(git -C server-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          agent=$(gh api repos/clickety-clacks/harklight-agent/releases/latest --jq .tag_name)
+          echo "agent=$agent" >> "$GITHUB_OUTPUT"
       - id: toolchain
         run: |
           ci=server-src/.github/workflows/server-ci.yml
@@ -70,6 +75,12 @@ jobs:
           otp-version: ${{ needs.resolve.outputs.otp }}
           elixir-version: ${{ needs.resolve.outputs.elixir }}
           version-type: strict
+      - name: Prepare Server dependencies
+        working-directory: server-src
+        run: |
+          mix local.hex --force --if-missing
+          mix local.rebar --force --if-missing
+          mix deps.get
       - name: Run Server adapter
         env:
           PERF_PROFILE: ${{ inputs.server_profile && '1' || '0' }}
@@ -124,11 +135,22 @@ jobs:
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
       - name: Run simulator adapter
         env:
+          PERF_AGENT_TAG: ${{ needs.resolve.outputs.agent }}
           PERF_DEVICE: ${{ matrix.device }}
           PERF_SERVER_DIR: ${{ github.workspace }}/server-src
         run: |
+          mkdir -p perf-output
+          agent_dir="$RUNNER_TEMP/perf-agent"
+          agent_release=$(lib/fetch.sh agent "$PERF_AGENT_TAG" "$agent_dir" macos-arm64)
+          archive=$(jq -r .file <<< "$agent_release")
+          sha=$(jq -r .sha256 <<< "$agent_release")
+          tar -xf "$archive" -C "$agent_dir"
+          HARKLIGHT_E2E_AGENT=$(find "$agent_dir" -type f -name harklight-agent -perm -100 | head -1)
+          test -x "$HARKLIGHT_E2E_AGENT"
+          export HARKLIGHT_E2E_AGENT
           python3 perf/runner.py run --source app-src --suite "app-$PERF_DEVICE" \
-            --dependency server "$PERF_SERVER_DIR" --out perf-output
+            --dependency server "$PERF_SERVER_DIR" --revision agent "$PERF_AGENT_TAG ($sha)" \
+            --out perf-output
       - uses: actions/upload-artifact@v4
         if: always()
         with:

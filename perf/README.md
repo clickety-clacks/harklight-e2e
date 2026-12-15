@@ -19,11 +19,14 @@ Percentiles use nearest rank. With few observations, p95 and p99 can both be the
 
 Put an executable adapter at `perf/run` in the suite repository (or pass `--adapter`).
 The runner executes it from the source checkout with the absolute artifact directory as its
-single argument. Use a fresh output directory per run. Create a disposable fixture,
-exercise the real product, and clean up the fixture even if a journey fails. Send
-command output to stdout or stderr for `adapter.log`. Write raw traces, fixture sizes,
-platform details and performance evidence to the output directory. Exit nonzero if the
-suite cannot finish, keeping any partial evidence available.
+single argument. Use a fresh output directory per run. The runner provides an empty
+`PERF_SCRATCH_DIR` for disposable fixture data and removes it after the adapter exits.
+Set up services or desktop sessions in the adapter and use its teardown routine to
+stop them and restore state on success or failure. A caller that needs exclusive access
+to a real desktop can run the whole command under its existing desktop lock.
+Send command output to stdout or stderr for `adapter.log`. Write raw traces, fixture
+sizes, platform details and performance evidence to the output directory. Exit nonzero
+if the suite cannot finish, keeping any partial evidence available.
 
 Write UTF-8 `samples.tsv` at the top of the output directory with this header:
 
@@ -40,7 +43,7 @@ platform, start time, elapsed time, and the count and percentiles per group. It 
 partial samples when an adapter fails and preserves the failing status.
 
 Other projects can check out a pinned revision of this repository and call the two Python
-commands from their own workflows. The runner uses only Python 3's standard library.
+commands from their own workflows. The runner uses only Python 3.10+'s standard library.
 Each project chooses its runners and fixtures and supplies its adapter.
 
 ```sh
@@ -48,7 +51,16 @@ python3 harklight-e2e/perf/runner.py run --source project --suite example --out 
 python3 harklight-e2e/perf/runner.py report --results artifacts --out report example
 ```
 
-Use `--dependency NAME PATH` to include another checkout's exact commit. For the
-report, pass the directory names of the expected suites beneath `--results`.
+Use `--dependency NAME PATH` to include another checkout's exact commit, or
+`--revision NAME REVISION` for a released binary identified by its tag and checksum.
+For the report, pass the directory names of the expected suites beneath `--results`.
 An absent result is listed as missing. Store the combined `report.json`, `summary.md`,
 and individual suite artifacts in the CI run.
+
+## Comparing runs
+
+Pass an earlier `report.json` with `--baseline` to see changes in p50, p95 and p99.
+Choose a baseline with the same fixture settings and an equivalent runner or simulator.
+The comparison matches successful suites by name and OS/architecture, then matches
+each journey, metric and unit. It records the baseline revisions and signed changes
+in the original units. Keep successive reports for a trend against the same baseline.
