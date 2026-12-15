@@ -1,0 +1,134 @@
+name: E2E performance
+
+on:
+  schedule:
+    - cron: "43 8 * * *"
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: App branch, tag or commit
+        default: main
+        type: string
+      server_ref:
+        description: Server branch, tag or commit
+        default: main
+        type: string
+      server_profile:
+        description: Capture the optional Server profile
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      app: ${{ steps.revisions.outputs.app }}
+      server: ${{ steps.revisions.outputs.server }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-app
+          ref: ${{ inputs.app_ref || 'main' }}
+          path: app-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ inputs.server_ref || 'main' }}
+          path: server-src
+          persist-credentials: false
+      - id: revisions
+        run: |
+          echo "app=$(git -C app-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "server=$(git -C server-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  server:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ needs.resolve.outputs.server }}
+          path: server-src
+          persist-credentials: false
+      - name: Run Server adapter
+        env:
+          PERF_PROFILE: ${{ inputs.server_profile && '1' || '0' }}
+        run: python3 perf/runner.py run --source server-src --suite server --out perf-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-server
+          path: perf-output/
+
+  app:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iphone, ipad]
+      max-parallel: 1
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-app
+          ref: ${{ needs.resolve.outputs.app }}
+          path: app-src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/harklight-server
+          ref: ${{ needs.resolve.outputs.server }}
+          path: server-src
+          persist-credentials: false
+      - name: Fixture tools
+        run: |
+          brew install coreutils openssl@3 xcodegen
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Run simulator adapter
+        env:
+          PERF_DEVICE: ${{ matrix.device }}
+          PERF_SERVER_DIR: ${{ github.workspace }}/server-src
+        run: |
+          python3 perf/runner.py run --source app-src --suite "app-$PERF_DEVICE" \
+            --dependency server "$PERF_SERVER_DIR" --out perf-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-app-${{ matrix.device }}
+          path: perf-output/
+
+  report:
+    needs: [app, server]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: perf-*
+          path: results/
+      - name: Summarize suites
+        if: always() && !cancelled()
+        run: |
+          python3 perf/runner.py report --results results --out report perf-server perf-app-iphone perf-app-ipad
+          cat report/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
+        with:
+          name: performance-report
+          path: report/
