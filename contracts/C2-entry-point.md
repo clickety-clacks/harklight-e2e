@@ -146,3 +146,18 @@ reported as a failed leg with the suite's log attached. A failing leg never stop
 
 The runner merges every leg's `result.json` into one `e2e-report.json` and a summary page. That file
 is defined with the runner (package E2); it carries each leg's `result.json` unchanged.
+
+### Hosted job receipts
+
+Receipt-capable Hosted runs carry a sanitized C2 projection in each private job
+log. `lib/full-run.sh merge` uses the existing authorized GitHub CLI account to
+read the exact Hosted run attempt and job IDs. The reader reconstructs the four
+existing manifest paths after checking job and leg bindings, complete numbered
+frames, the SHA-256 digest and the projection schema. Failed and unreached rows
+keep their original statuses. Missing and invalid receipts cannot grant a pass.
+Historical runs still use their Hosted result artifact.
+
+The projection carries stable case names, statuses, areas and revision evidence.
+It excludes raw logs, free-form details, screenshots, attachments and browser
+or callback data. The caller retains only the approved report and
+`hosted-receipt-provenance.json` in the existing private evidence custody.

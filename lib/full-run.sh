@@ -204,7 +204,16 @@ merge() {
   local hosted_status=skipped
   if [[ $hosted_run != - ]]; then
     hosted_status=$(gh run view "$hosted_run" -R "$HOSTED" --json conclusion --jq .conclusion)
-    gh run download "$hosted_run" -R "$HOSTED" -n hosted-e2e-result -D "$work/hosted" || hosted_status="no hosted-e2e-result artifact ($hosted_status)"
+    local hosted_transport
+    if hosted_transport=$(python3 "$here/hosted-receipts.py" read "$hosted_run" "$work/hosted-receipts"); then
+      if [[ "$hosted_transport" == receipts ]]; then
+        mv "$work/hosted-receipts" "$work/hosted"
+      elif [[ "$hosted_transport" == historical ]]; then
+        gh run download "$hosted_run" -R "$HOSTED" -n hosted-e2e-result -D "$work/hosted" || hosted_status="no hosted-e2e-result artifact ($hosted_status)"
+      fi
+    else
+      hosted_status="validated Hosted job receipts unavailable ($hosted_status)"
+    fi
   fi
   # Add Hosted evidence to the public tuple before the existing report merge.
   HOSTED_RUN=$hosted_run HOSTED_STATUS=$hosted_status MERGE_MODE=$mode node -e '
@@ -214,6 +223,8 @@ merge() {
     const hostedSelected = paired || tuple.suite_select === "all" || tuple.suite_select.split(",").some(a => a.trim().startsWith("hosted-"));
     if (e.HOSTED_RUN === "-" && !hostedSelected) { fs.writeFileSync(`${work}/tuple.json`, JSON.stringify(tuple)); process.exit(0); }
     const url = e.HOSTED_RUN === "-" ? null : `https://github.com/clickety-clacks/harklight-hosted/actions/runs/${e.HOSTED_RUN}`;
+    const receiptPath = `${work}/hosted/receipt-states.json`;
+    const receiptStates = fs.existsSync(receiptPath) ? JSON.parse(fs.readFileSync(receiptPath)).states : null;
     const legs = [
       { leg: "hosted", suite: "hosted", repository: "harklight-hosted", file: "result.json", exercises: ["server", "agent", "hosted"] },
       { leg: "hosted-web", suite: "web", repository: "harklight-web", file: "web/result.json", exercises: ["server", "agent", "web", "hosted"] },
@@ -236,7 +247,10 @@ merge() {
       // A Web under test with no journeys yet (a bundled Web older than Web'"'"'s e2e/run) gets none on the Hosted stack:
       // Hosted then writes no web/result.json, and the leg is absent, as a public leg with no suite is.
       // Only when the Hosted run succeeded: a Web journeys step that failed before its reporter also leaves none.
-      if (l.leg === "hosted-web" && url && e.HOSTED_STATUS === "success" && !fs.existsSync(src) && fs.existsSync(`${work}/hosted/result.json`)) {
+      const receiptState = receiptStates?.[l.leg === "hosted-web" ? "web" : l.leg];
+      if (receiptState === "invalid" || receiptState === "missing") detail = `Hosted receipt reports ${receiptState} evidence`;
+      const webAbsent = receiptStates ? receiptState === "skipped" : e.HOSTED_STATUS === "success";
+      if (l.leg === "hosted-web" && url && webAbsent && !fs.existsSync(src) && fs.existsSync(`${work}/hosted/result.json`)) {
         status = "absent"; detail = "the Hosted run had no Web journeys for the Web under test";
       }
       if (fs.existsSync(src)) {
@@ -286,6 +300,9 @@ merge() {
   if [[ $mode == --prerelease ]]; then summary="$work/summary.md"; fi
   GITHUB_RUN_ID=$public_run GITHUB_REPOSITORY=$E2E GITHUB_SERVER_URL=https://github.com \
     node "$here/report.mjs" "$work/tuple.json" "$work/legs" "$out" >"$summary" || code=$?
+  if [[ -f "$work/hosted/receipt-states.json" ]]; then
+    (umask 077; cp "$work/hosted/receipt-states.json" "$out/hosted-receipt-provenance.json")
+  fi
   if [[ $mode == --prerelease ]]; then
     cat "$summary"
   else
