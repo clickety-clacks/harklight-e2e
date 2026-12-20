@@ -198,6 +198,14 @@ and the saved copy show each with its time, person and address, and a second
 person, signed in but not an administrator, is refused both. A Server without the
 page leaves SH-02 out and says so in the result's `note`.
 
+SH-03 then restarts that Server with `ATTENTION_SERVER_PEOPLE=1` and, with no
+further restart, has the owner invite a person who joins in a second browser with
+their own passkey, cancel another invitation, give and remove the administrator
+role, and name an unnamed person. The owner then locks that person out, which
+must stop their browser, passkey, a signed-in app and a connected agent at once,
+lets them back in, locks them out again and deletes their account. A Server that
+cannot do all of that is reported as inapplicable.
+
 To run just the journey against a local package:
 
 ```sh
