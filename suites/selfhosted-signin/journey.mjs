@@ -245,7 +245,8 @@ async function runJourney() {
   const olderThanIdleExpiry = version && releaseTag === `v${version[1]}` &&
     (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 75));
   if (olderThanIdleExpiry) {
-    result.note = 'SH-06 left out: browser idle expiry starts with Server v0.2.75.';
+    result.note = [result.note, 'SH-06 left out: browser idle expiry starts with Server v0.2.75.']
+      .filter(Boolean).join(' ');
   } else {
     await idleExpiryJourney(page, origin, start);
   }
