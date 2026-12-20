@@ -2,6 +2,7 @@ import { chromium } from 'playwright';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
@@ -13,12 +14,14 @@ const freePort = () => new Promise(done => {
   server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(() => done(port)); });
 });
 const state = join(root, 'state');
-let server, browser;
+let server, browser, activityApplies = true;
 const started = new Date().toISOString();
 const result = { schema: 1, suite: 'selfhosted-signin', suite_commit: null, select: ['enroll', 'install'], versions: {}, servers: {}, started_at: started, finished_at: null, operations: [], passed: false };
 const row = { name: 'SH-01 Fresh bootstrap, create owner passkey, sign out and sign in', areas: ['enroll', 'install'], status: 'fail', detail: '', duration_ms: null, evidence: null, stands_in: [] };
 const activityRow = { name: 'SH-02 The Activity record shows a failed and a successful sign-in and a settings change, and the saved copy has them', areas: ['enroll'], status: 'not_run', detail: 'The sign-in journey did not get far enough.', duration_ms: null, evidence: null, stands_in: [] };
 let log = '';
+
+let owner;
 
 async function runJourney() {
   execFileSync('tar', ['-xzf', resolve(archive), '-C', root]);
@@ -39,6 +42,7 @@ async function runJourney() {
   // Use only the package's bootstrap, including its generated web settings.
   execFileSync(join(pkg, 'bin/harklight-bootstrap'), [state, 'localhost', origin], { stdio: 'pipe' });
   const settings = readFileSync(join(state, 'server.env'), 'utf8');
+  owner = /ATTENTION_SERVER_DASHBOARD_OWNER_PERSON=['"]?([0-9a-f-]{36})/.exec(settings)?.[1];
   assert.match(settings, /ATTENTION_SERVER_SIGN_IN_S1=1/);
   assert.match(settings, /ATTENTION_SERVER_DASHBOARD_PORT=/);
   // Other listeners use independent scratch ports; the dashboard uses bootstrap's address.
@@ -94,15 +98,20 @@ async function runJourney() {
   await page.getByRole('button', { name: 'Use a passkey' }).click();
   await page.waitForURL('**/inbox');
   row.status = 'pass'; row.detail = 'Packaged bootstrap enabled web sign-in; owner created and reused a passkey; claimed creation endpoints refused.';
-  await activityJourney(page, origin);
-  result.passed = true;
+  await activityJourney(page, origin, async (owner) => {
+    process.kill(-server.pid, 'SIGTERM');
+    await new Promise(done => server.once('exit', done));
+    writeFileSync(launcher, readFileSync(launcher, 'utf8').replace('\nexec ', `\nexport ATTENTION_SERVER_DASHBOARD_OWNER_PERSON=${owner}\nexec `));
+    start();
+  });
 }
 
-async function activityJourney(page, origin) {
+async function activityJourney(page, origin, restartWithOwner) {
   const activityStarted = Date.now();
   const response = await page.goto(origin + '/admin/activity');
   if (response.status() === 404) {
-    activityRow.detail = 'Inapplicable: this Server has no Activity page.';
+    activityApplies = false;
+    result.note = 'SH-02 left out: this Server has no Activity page.';
     return;
   }
   activityRow.status = 'fail';
@@ -113,18 +122,55 @@ async function activityJourney(page, origin) {
       return (await fetch('/levels', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(current) })).status;
     });
     assert.equal(saved, 200);
+    assert.ok(owner, 'bootstrap settings name no dashboard owner');
+    // The page shows whole minutes.
+    const earliest = Math.floor(Date.parse(started) / 60000) * 60000;
+    const during = (text) => { const at = Date.parse(text); assert.ok(at >= earliest && at <= Date.now(), `time outside this run: ${text}`); };
+    const loopback = /^(127\.0\.0\.1|::1)$/;
+    // A person without a name is shown by the start of their id.
+    const known = `No name yet ${owner.slice(0, 8)}`;
+    const expected = [
+      ['Sign-in failed: wrong one-time code', 'Not known', ''],
+      ['Signed in with a passkey', known, owner],
+      ['Changed a setting: Priority levels', known, owner],
+    ];
+
     await page.goto(origin + '/admin/activity');
-    const lines = await page.locator('tbody tr').allInnerTexts();
-    const has = (pattern) => assert.ok(lines.some(line => pattern.test(line)), `no line matches ${pattern}:\n${lines.join('\n')}`);
-    has(/Not known\s+Sign-in failed: wrong one-time code\s+(127\.0\.0\.1|::1)/);
-    has(/Signed in with a passkey\s+(127\.0\.0\.1|::1)/);
-    has(/Changed a setting: Priority levels/);
+    const rows = await page.locator('tbody tr').evaluateAll(all => all.map(row => Array.from(row.cells, cell => cell.innerText.trim())));
+    for (const [sentence, who] of expected) {
+      const line = rows.find(cells => cells[2] === sentence && cells[1] === who);
+      assert.ok(line, `no line "${who}: ${sentence}" in ${JSON.stringify(rows)}`);
+      during(line[0]);
+      assert.match(line[3], loopback);
+    }
+
     const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('link', {name: 'Save a copy', exact: true}).click()]);
     assert.equal(download.suggestedFilename(), 'harklight-activity.csv');
-    const copy = readFileSync(await download.path(), 'utf8');
-    for (const text of ['Sign-in failed: wrong one-time code', 'Signed in with a passkey', 'Changed a setting: Priority levels']) assert.ok(copy.includes(text), `the saved copy lacks "${text}"`);
+    const [header, ...records] = readFileSync(await download.path(), 'utf8').trim().split('\r\n')
+      .map(line => Array.from(line.matchAll(/"((?:[^"]|"")*)"/g), match => match[1].replaceAll('""', '"')));
+    const copy = records.map(record => Object.fromEntries(header.map((name, index) => [name, record[index]])));
+    for (const [sentence, who, person] of expected) {
+      const line = copy.find(record => record.what_happened === sentence && record.who === who);
+      assert.ok(line, `the saved copy lacks "${who}: ${sentence}"`);
+      assert.equal(line.person_id, person);
+      during(line.when_utc);
+      assert.match(line.where_from, loopback);
+    }
+
+    // The same signed-in browser, once someone else is the configured owner.
+    await restartWithOwner(randomUUID());
+    const deadline = Date.now() + 60000;
+    while (true) {
+      try { await page.goto(origin + '/sign-in'); break; }
+      catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
+    }
+    for (const path of ['/admin/activity', '/admin/activity.csv']) {
+      const refused = await page.evaluate(async path => { const answer = await fetch(path); return [answer.status, await answer.text()]; }, path);
+      assert.equal(refused[0], 403, `${path} for a non-administrator`);
+      assert.ok(!refused[1].includes('one-time code'));
+    }
     activityRow.status = 'pass';
-    activityRow.detail = 'The page and the saved copy showed the refused code, the passkey sign-in and the level change.';
+    activityRow.detail = 'The page and the saved copy showed the refused code, the passkey sign-in and the level change with time, person and address; a non-administrator was refused both.';
   } finally {
     activityRow.duration_ms = Date.now() - activityStarted;
   }
@@ -142,7 +188,10 @@ try {
     await new Promise(done => server.once('exit', done));
   }
   row.duration_ms = Date.now() - Date.parse(started);
-  result.finished_at = new Date().toISOString(); result.operations = [row, activityRow];
+  result.finished_at = new Date().toISOString(); // A Server too old for a journey leaves it out; one that should have run it does not.
+  if (row.status === 'not_run') result.note = `SH-02 left out: ${row.detail}`;
+  result.operations = activityApplies && row.status !== 'not_run' ? [row, activityRow] : [row];
+  result.passed = result.operations.every(operation => operation.status === 'pass');
   writeFileSync(join(out, 'result.json'), JSON.stringify(result, null, 2));
   writeFileSync(join(out, 'server.log'), log);
   rmSync(root, {recursive:true, force:true});

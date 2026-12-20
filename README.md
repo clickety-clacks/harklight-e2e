@@ -192,6 +192,12 @@ For published Server releases older than v0.2.74, the report lists SH-01 as
 inapplicable. The other signup and sign-in journeys still run, and Server
 commit builds still have to pass SH-01 even if their version has yet to be bumped.
 
+The same journey then runs SH-02 on a Server that has the Activity page: after a
+refused one-time code, a passkey sign-in and a priority level change, the page
+and the saved copy show each with its time, person and address, and a signed-in
+person who is not the configured owner is refused both. A Server without the
+page leaves SH-02 out and says so in the result's `note`.
+
 To run just the journey against a local package:
 
 ```sh
