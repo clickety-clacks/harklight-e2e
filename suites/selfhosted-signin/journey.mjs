@@ -2,7 +2,6 @@ import { chromium } from 'playwright';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
@@ -98,15 +97,39 @@ async function runJourney() {
   await page.getByRole('button', { name: 'Use a passkey' }).click();
   await page.waitForURL('**/inbox');
   row.status = 'pass'; row.detail = 'Packaged bootstrap enabled web sign-in; owner created and reused a passkey; claimed creation endpoints refused.';
-  await activityJourney(page, origin, async (owner) => {
+  await activityJourney(page, origin, async () => {
+    // A second person, added the way the stack fixture adds one: an operator
+    // bootstrap with their own owner certificate while the Server is stopped.
+    const [cert, key] = [join(root, 'second.pem'), join(root, 'second.key')];
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-days', '2', '-subj', '/CN=Harklight owner',
+      '-keyout', key, '-out', cert, '-addext', 'basicConstraints=critical,CA:FALSE',
+      '-addext', 'keyUsage=critical,digitalSignature', '-addext', 'extendedKeyUsage=clientAuth'], { stdio: 'pipe' });
     process.kill(-server.pid, 'SIGTERM');
     await new Promise(done => server.once('exit', done));
-    writeFileSync(launcher, readFileSync(launcher, 'utf8').replace('\nexec ', `\nexport ATTENTION_SERVER_DASHBOARD_OWNER_PERSON=${owner}\nexec `));
+    const harklight = join(pkg, 'bin/harklight');
+    const env = { ...process.env, HOME: root };
+    const person = execFileSync(harklight, ['operator', 'bootstrap', '--store', join(state, 'relay.sqlite3'), '--owner-cert', cert],
+      { env: { ...env, ATTENTION_SERVER_ENABLE: '0' }, encoding: 'utf8' }).trim().split('\n').at(-1);
     start();
+    const deadline = Date.now() + 60000;
+    let output;
+    while (true) {
+      try {
+        output = execFileSync(harklight, ['owner', 'sign-in-code', '--connect', '127.0.0.1', '--name', 'localhost', '--port', String(ports[2]),
+          '--ca', join(state, 'tls/ca.pem'), '--cert', cert, '--key', key, '--person', person], { env, encoding: 'utf8', stdio: 'pipe' });
+        break;
+      } catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 500)); }
+    }
+    const code = /One-time code: (\S+)/.exec(output)[1];
+    const other = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+    await other.goto(origin + '/sign-in');
+    const signedIn = await other.evaluate(async code => (await fetch('/sign-in/code', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({code}) })).status, code);
+    assert.equal(signedIn, 200);
+    return other;
   });
 }
 
-async function activityJourney(page, origin, restartWithOwner) {
+async function activityJourney(page, origin, secondPerson) {
   const activityStarted = Date.now();
   const response = await page.goto(origin + '/admin/activity');
   if (response.status() === 404) {
@@ -157,20 +180,14 @@ async function activityJourney(page, origin, restartWithOwner) {
       assert.match(line.where_from, loopback);
     }
 
-    // The same signed-in browser, once someone else is the configured owner.
-    await restartWithOwner(randomUUID());
-    const deadline = Date.now() + 60000;
-    while (true) {
-      try { await page.goto(origin + '/sign-in'); break; }
-      catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
-    }
+    const other = await secondPerson();
     for (const path of ['/admin/activity', '/admin/activity.csv']) {
-      const refused = await page.evaluate(async path => { const answer = await fetch(path); return [answer.status, await answer.text()]; }, path);
+      const refused = await other.evaluate(async path => { const answer = await fetch(path); return [answer.status, await answer.text()]; }, path);
       assert.equal(refused[0], 403, `${path} for a non-administrator`);
       assert.ok(!refused[1].includes('one-time code'));
     }
     activityRow.status = 'pass';
-    activityRow.detail = 'The page and the saved copy showed the refused code, the passkey sign-in and the level change with time, person and address; a non-administrator was refused both.';
+    activityRow.detail = 'The page and the saved copy showed the refused code, the passkey sign-in and the level change with time, person and address; a second person, not an administrator, was refused both.';
   } finally {
     activityRow.duration_ms = Date.now() - activityStarted;
   }

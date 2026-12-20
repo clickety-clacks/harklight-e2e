@@ -194,8 +194,8 @@ commit builds still have to pass SH-01 even if their version has yet to be bumpe
 
 The same journey then runs SH-02 on a Server that has the Activity page: after a
 refused one-time code, a passkey sign-in and a priority level change, the page
-and the saved copy show each with its time, person and address, and a signed-in
-person who is not the configured owner is refused both. A Server without the
+and the saved copy show each with its time, person and address, and a second
+person, signed in but not an administrator, is refused both. A Server without the
 page leaves SH-02 out and says so in the result's `note`.
 
 To run just the journey against a local package:
