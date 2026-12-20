@@ -220,7 +220,7 @@ jobs:
             const result = exists ? JSON.parse(fs.readFileSync(`${dir}/result.json`)) : null;
             const journey = result?.operations?.find(row => row.status === "fail") ?? result?.operations?.[0];
             const status = journey?.status === "not_run" ? "not_run" : result?.passed ? "passed" : "failed";
-            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status, detail: journey?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null}));'
+            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status, detail: journey?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null, note: result?.note}));'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
