@@ -185,8 +185,8 @@ extracts the exact Server package under test, bootstraps a fresh private state
 with an HTTPS web address, starts that package and drives Chromium with a
 resident virtual passkey. The owner creates an account, reaches the inbox,
 signs out, sees normal sign-in, and signs in again with the passkey. It also
-checks that both create endpoints refuse a claimed owner. No owner sign-in code
-is used. The `leg-selfhosted-signin` artifact retains the journey result and Server
+checks that both create endpoints refuse a claimed owner. SH-01 uses no owner
+sign-in code; on a Server that prints a setup link, SH-04 does. The `leg-selfhosted-signin` artifact retains the journey result and Server
 log; its result is counted in the standard report and paired prerelease verdict.
 For published Server releases older than v0.2.74, the report lists SH-01 as
 inapplicable. The other signup and sign-in journeys still run, and Server
