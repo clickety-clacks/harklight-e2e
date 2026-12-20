@@ -315,8 +315,8 @@ async function peopleJourney(origin, admin, ports) {
   const ownerRow = row(admin, 'No name yet').filter({ has: admin.getByText('You', { exact: true }) });
   await ownerRow.getByText('Actions').click();
   await ownerRow.getByText('Add a name', { exact: true }).click();
-  await admin.getByLabel('Name', { exact: true }).fill('Alex Kim');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await ownerRow.getByLabel('Name', { exact: true }).fill('Alex Kim');
+  await ownerRow.getByRole('button', { name: 'Save', exact: true }).click();
   await row(admin, 'Alex Kim').getByText('You', { exact: true }).waitFor();
 
   const link = await invite(admin, 'Dana Whitfield');
