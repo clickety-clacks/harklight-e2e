@@ -242,6 +242,13 @@ async function runJourney() {
     }
     people.duration_ms = Date.now() - began;
   }
+  const olderThanIdleExpiry = version && releaseTag === `v${version[1]}` &&
+    (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 75));
+  if (olderThanIdleExpiry) {
+    result.note = 'SH-06 left out: browser idle expiry starts with Server v0.2.75.';
+  } else {
+    await idleExpiryJourney(page, origin, start);
+  }
   if (!linked) return;
   await stopServer();
   await recoveryJourney(pkg);
@@ -261,6 +268,35 @@ async function scenario(name, run) {
     await stopServer();
     entry.duration_ms = Date.now() - began;
   }
+}
+
+async function idleExpiryJourney(page, origin, start) {
+  await scenario('SH-06 A browser must sign in after 90 days without use', async () => {
+    const msPerDay = 24 * 60 * 60 * 1000;
+    const visitAfter = async (days, destination) => {
+      // Close the page between observations so its live feed cannot refresh activity.
+      await page.goto('about:blank');
+      await stopServer();
+      start({ ATTENTION_SERVER_TEST_CLOCK_OFFSET_MS: String(days * msPerDay) });
+      const deadline = Date.now() + 60000;
+      while (true) {
+        try { await page.goto(origin + '/inbox'); break; }
+        catch (error) {
+          if (Date.now() >= deadline || server.exitCode !== null) throw error;
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      }
+      await page.waitForURL(destination);
+    };
+
+    await visitAfter(89, '**/inbox');
+    // This is beyond 90 days from creation and two days from the last visit.
+    await visitAfter(91, '**/inbox');
+    await visitAfter(182, /\/sign-in(?:\?|$)/);
+    await page.getByRole('button', { name: 'Use a passkey' }).click();
+    await page.waitForURL('**/inbox');
+    return 'The browser stayed signed in after 89 idle days and beyond 90 days from creation after returning. After another 91 idle days it had to sign in, and its passkey still worked.';
+  });
 }
 
 async function recoveryJourney(pkg) {
