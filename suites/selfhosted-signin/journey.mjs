@@ -3,6 +3,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import https from 'node:https';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 
@@ -18,6 +20,7 @@ const started = new Date().toISOString();
 const result = { schema: 1, suite: 'selfhosted-signin', suite_commit: null, select: ['enroll', 'install'], versions: {}, servers: {}, started_at: started, finished_at: null, operations: [], passed: false };
 const row = { name: 'SH-01 Fresh bootstrap, create owner passkey, sign out and sign in', areas: ['enroll', 'install'], status: 'fail', detail: '', duration_ms: null, evidence: null, stands_in: [] };
 const activityRow = { name: 'SH-02 The Activity record shows a failed and a successful sign-in and a settings change, and the saved copy has them', areas: ['enroll'], status: 'not_run', detail: 'The sign-in journey did not get far enough.', duration_ms: null, evidence: null, stands_in: [] };
+const people = { name: 'SH-03 Invite a person, choose administrators, lock a person out and delete their account without a restart', areas: ['enroll'], status: 'not_run', detail: 'SH-01 did not pass.', duration_ms: null, evidence: null, stands_in: [] };
 let log = '';
 
 let owner;
@@ -48,8 +51,8 @@ async function runJourney() {
   const ports = await Promise.all([freePort(), freePort(), freePort()]);
   const launcher = join(root, 'start.sh');
   writeFileSync(launcher, `#!/bin/bash\nset -e\nsource "${state}/server.env"\nexport ATTENTION_SERVER_PORT=${ports[0]} ATTENTION_SERVER_ENROLL_PORT=${ports[1]} ATTENTION_SERVER_OWNER_PORT=${ports[2]}\nexec "${pkg}/bin/attention_server" start\n`);
-  const start = () => {
-    server = spawn('bash', [launcher], { detached: true });
+  const start = (env = {}) => {
+    server = spawn('bash', [launcher], { detached: true, env: { ...process.env, ...env } });
     server.stdout.on('data', b => { log += b; }); server.stderr.on('data', b => { log += b; });
   };
   start();
@@ -97,6 +100,13 @@ async function runJourney() {
   await page.getByRole('button', { name: 'Use a passkey' }).click();
   await page.waitForURL('**/inbox');
   row.status = 'pass'; row.detail = 'Packaged bootstrap enabled web sign-in; owner created and reused a passkey; claimed creation endpoints refused.';
+  const ready = async () => {
+    const deadline = Date.now() + 60000;
+    while (true) {
+      try { await page.goto(origin); break; }
+      catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
+    }
+  };
   await activityJourney(page, origin, async () => {
     // A second person, added the way the stack fixture adds one: an operator
     // bootstrap with their own owner certificate while the Server is stopped.
@@ -104,8 +114,7 @@ async function runJourney() {
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-days', '2', '-subj', '/CN=Harklight owner',
       '-keyout', key, '-out', cert, '-addext', 'basicConstraints=critical,CA:FALSE',
       '-addext', 'keyUsage=critical,digitalSignature', '-addext', 'extendedKeyUsage=clientAuth'], { stdio: 'pipe' });
-    process.kill(-server.pid, 'SIGTERM');
-    await new Promise(done => server.once('exit', done));
+    await stopServer();
     const harklight = join(pkg, 'bin/harklight');
     const env = { ...process.env, HOME: root };
     const person = execFileSync(harklight, ['operator', 'bootstrap', '--store', join(state, 'relay.sqlite3'), '--owner-cert', cert],
@@ -127,6 +136,30 @@ async function runJourney() {
     assert.equal(signedIn, 200);
     return other;
   });
+
+  // People and administrators are behind a Server flag while unfinished.
+  people.status = 'fail';
+  await stopServer();
+  start({ ATTENTION_SERVER_PEOPLE: '1' });
+  await ready();
+  const began = Date.now();
+  // Account deletion was the last part added. Where it exists, asking for an
+  // unknown person draws the People page; elsewhere the route is unknown.
+  const deletion = await page.request.get(origin + '/people/unknown/delete');
+  if (deletion.status() === 404 && (await deletion.text()) === 'Not found') {
+    people.status = 'not_run';
+    people.detail = 'Inapplicable: this Server cannot invite, lock out and delete people.';
+  } else {
+    try {
+      await peopleJourney(origin, page, ports);
+      people.status = 'pass';
+      people.detail = 'On one running Server an administrator invited a person who joined with their own passkey, cancelled another invitation, gave and removed the administrator role, named an unnamed person, locked a person out of their browser, passkey, app and agent, let them back in, and deleted their account.';
+    } catch (error) {
+      people.detail = error.stack;
+      await page.screenshot({ path: join(out, 'people.png'), fullPage: true });
+    }
+    people.duration_ms = Date.now() - began;
+  }
 }
 
 async function activityJourney(page, origin, secondPerson) {
@@ -193,22 +226,206 @@ async function activityJourney(page, origin, secondPerson) {
   }
 }
 
+async function stopServer() {
+  if (!server || server.exitCode !== null) return;
+  const exited = new Promise(done => server.once('exit', done));
+  process.kill(-server.pid, 'SIGTERM');
+  await exited;
+}
+
+// A separate browser with its own passkeys.
+async function newPerson() {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  return page;
+}
+
+// Signs an app in the way the phone does: a person approves it with a one-time
+// code, and the app proves its own key. Returns what the app sends from then on.
+async function signInApp(origin, page) {
+  const secret = () => randomBytes(32).toString('base64url');
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const post = async (path, data) => {
+    const response = await page.request.post(origin + path, { data, headers: { origin } });
+    assert.equal(response.status(), 200, path);
+    return response.json();
+  };
+  const verifier = secret(), bearer = secret();
+  const { transaction } = await post('/v2/auth/transactions', { verifier_hash: digest(verifier) });
+  await page.goto(origin + '/connections');
+  await page.getByRole('button', { name: 'Create one-time code' }).click();
+  const code = /\b[A-Z2-7]{10}\b/.exec(await page.locator('main').innerText())[0];
+  await post('/sign-in/code', { code, transaction });
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const proof = `harklight-v2:sign-in\n${transaction}\n${digest(bearer)}`;
+  await post('/v2/auth/sign-in', {
+    transaction, verifier, label: 'Phone', session_hash: digest(bearer),
+    public_key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+    signature: sign('sha256', Buffer.from(proof), privateKey).toString('base64url')
+  });
+  return bearer;
+}
+
+// Connects an agent the way the agent program does: it sends its certificate and
+// the person approves the code. Returns a read of the agent's own inbox.
+async function connectAgent(origin, page, [devicePort, enrollPort]) {
+  const key = join(root, 'agent.key'), cert = join(root, 'agent.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+    '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=agent'], { stdio: 'pipe' });
+  const call = (options, body) => new Promise((done, fail) => {
+    const request = https.request({ host: 'localhost', agent: false, rejectUnauthorized: false, ...options }, response => {
+      let text = '';
+      response.on('data', part => { text += part; });
+      response.on('end', () => done({ status: response.statusCode, text }));
+      response.on('error', fail);
+    });
+    request.on('error', fail);
+    request.end(body);
+  });
+  const body = JSON.stringify({ public_certificate: readFileSync(cert, 'utf8'), label: 'Agent', enrollment_kind: 'agent' });
+  const enrolled = await call({ port: enrollPort, path: '/enroll', method: 'POST',
+    headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, body);
+  assert.ok(enrolled.status < 300, `enroll: ${enrolled.status} ${enrolled.text}`);
+  await page.goto(`${origin}/devices/waiting/${JSON.parse(enrolled.text).approval_code}`);
+  await page.getByRole('button', { name: 'Approve this connection', exact: true }).click();
+  await page.getByRole('button', { name: 'Approve this connection', exact: true }).waitFor({ state: 'detached' });
+  return async () => (await call({ port: devicePort, path: '/v2/inbox', key: readFileSync(key), cert: readFileSync(cert) })).status;
+}
+
+async function peopleJourney(origin, admin, ports) {
+  const pid = server.pid;
+  const row = (page, name) => page.locator('li.member').filter({ hasText: name });
+  const act = async (page, name, action) => {
+    await row(page, name).getByText('Actions').click();
+    await row(page, name).getByText(action, { exact: true }).click();
+  };
+  const invite = async (page, name) => {
+    await page.goto(origin + '/people');
+    await page.getByLabel('Their name').fill(name);
+    await page.getByRole('button', { name: 'Create invitation link' }).click();
+    await page.getByText(`Send this link to ${name}`, { exact: true }).waitFor();
+    return page.locator('#tappable-link').innerText();
+  };
+
+  // The first person was added by the installer, so they have no name yet.
+  await admin.goto(origin + '/people');
+  const ownerRow = row(admin, 'No name yet').filter({ has: admin.getByText('You', { exact: true }) });
+  await ownerRow.getByText('Actions').click();
+  await ownerRow.getByText('Add a name', { exact: true }).click();
+  await admin.getByLabel('Name', { exact: true }).fill('Alex Kim');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await row(admin, 'Alex Kim').getByText('You', { exact: true }).waitFor();
+
+  const link = await invite(admin, 'Dana Whitfield');
+  await row(admin, 'Dana Whitfield').getByText('joined yet').waitFor();
+  await admin.goto(origin + '/people');
+  await act(admin, 'Dana Whitfield', 'Show the link again');
+  assert.equal(await admin.locator('#tappable-link').innerText(), link);
+  await admin.screenshot({ path: join(out, 'people-invited.png'), fullPage: true });
+
+  const dana = await newPerson();
+  await dana.goto(link);
+  await dana.getByText('You are joining as Dana Whitfield.').waitFor();
+  await dana.getByRole('button', { name: 'Create a passkey', exact: true }).click();
+  await dana.waitForURL('**/inbox');
+  assert.equal((await dana.request.get(origin + '/people')).status(), 403);
+
+  const late = await newPerson();
+  await late.goto(link);
+  await late.getByText('already used or cancelled').waitFor();
+
+  const cancelled = await invite(admin, 'Sam Ortiz');
+  await act(admin, 'Sam Ortiz', 'Cancel invitation');
+  await row(admin, 'Sam Ortiz').waitFor({ state: 'detached' });
+  await late.goto('about:blank');
+  await late.goto(cancelled);
+  await late.getByText('already used or cancelled').waitFor();
+
+  await act(admin, 'Dana Whitfield', 'Make administrator');
+  await row(admin, 'Dana Whitfield').getByText('Administrator', { exact: true }).waitFor();
+  await dana.goto(origin + '/people');
+  await row(dana, 'Dana Whitfield').getByText('You', { exact: true }).waitFor();
+  // Nobody can change their own role or lock themself out.
+  for (const action of ['Remove administrator role', 'Lock out…'])
+    assert.equal(await row(dana, 'Dana Whitfield').getByText(action).count(), 0);
+  assert.equal((await dana.request.get(origin + '/prioritization')).status(), 200);
+
+  await act(admin, 'Dana Whitfield', 'Remove administrator role');
+  await row(admin, 'Dana Whitfield').getByText('Administrator', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal((await dana.request.get(origin + '/people')).status(), 403);
+
+  // Dana's own passkey signs them in again.
+  await dana.context().clearCookies();
+  await dana.goto(origin + '/sign-in');
+  await dana.getByRole('button', { name: 'Use a passkey' }).click();
+  await dana.waitForURL('**/inbox');
+
+  // Locking Dana out stops the browser, the passkey, the app and the agent at once.
+  const bearer = await signInApp(origin, dana);
+  const agentStatus = await connectAgent(origin, dana, ports);
+  const app = await browser.newContext({ ignoreHTTPSErrors: true });
+  const appStatus = async () =>
+    (await app.request.get(origin + '/v2/inbox', { headers: { authorization: `Bearer ${bearer}` } })).status();
+  const usePasskey = async () => {
+    await dana.goto(origin + '/sign-in');
+    await dana.getByRole('heading', { name: 'Sign in to Harklight', exact: true }).waitFor();
+    const answer = dana.waitForResponse('**/sign-in/passkey/finish');
+    await dana.getByRole('button', { name: 'Use a passkey' }).click();
+    return (await answer).status();
+  };
+  const lockOut = async () => {
+    await act(admin, 'Dana Whitfield', 'Lock out…');
+    await row(admin, 'Dana Whitfield').getByRole('button', { name: 'Lock out', exact: true }).click();
+    await row(admin, 'Dana Whitfield').getByText(/^Locked out .+ by Alex Kim$/).waitFor();
+  };
+  assert.equal(await appStatus(), 200);
+  assert.equal(await agentStatus(), 200);
+  await lockOut();
+  await admin.screenshot({ path: join(out, 'people-locked.png'), fullPage: true });
+  assert.equal(await appStatus(), 403);
+  assert.equal(await agentStatus(), 403);
+  assert.equal(await usePasskey(), 401);
+
+  await act(admin, 'Dana Whitfield', 'Let back in');
+  await row(admin, 'Dana Whitfield').getByText('Locked out', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal(await appStatus(), 200);
+  assert.equal(await agentStatus(), 200);
+  assert.equal(await usePasskey(), 200);
+  await dana.waitForURL('**/inbox');
+
+  await lockOut();
+  await act(admin, 'Dana Whitfield', 'Delete account…');
+  await admin.screenshot({ path: join(out, 'people-delete.png'), fullPage: true });
+  await row(admin, 'Dana Whitfield').getByRole('button', { name: 'Delete account', exact: true }).click();
+  await row(admin, 'Dana Whitfield').waitFor({ state: 'detached' });
+  assert.equal(await appStatus(), 401);
+  // The agent's certificate is no longer known, so its connection is refused.
+  await assert.rejects(agentStatus(), ({ code }) => /^(ERR_SSL_|ECONNRESET$|EPIPE$)/.test(code));
+  assert.equal(await usePasskey(), 401);
+  assert.equal(server.pid, pid);
+  assert.equal(server.exitCode, null);
+}
+
 try {
   await runJourney();
 } catch (error) {
-  if (row.status === 'pass') activityRow.detail = error.stack;
-  else row.detail = error.stack;
+  if (people.status === 'fail') people.detail = error.stack;
+  else if (row.status === 'pass') {
+    activityRow.status = 'fail';
+    activityRow.detail = error.stack;
+  } else row.detail = error.stack;
 } finally {
   if (browser) await browser.close();
-  if (server && server.exitCode === null) {
-    process.kill(-server.pid, 'SIGTERM');
-    await new Promise(done => server.once('exit', done));
-  }
-  row.duration_ms = Date.now() - Date.parse(started);
+  await stopServer();
+  row.duration_ms = Date.now() - Date.parse(started) - (activityRow.duration_ms ?? 0) - (people.duration_ms ?? 0);
   result.finished_at = new Date().toISOString(); // A Server too old for a journey leaves it out; one that should have run it does not.
   if (row.status === 'not_run') result.note = `SH-02 left out: ${row.detail}`;
   result.operations = activityApplies && row.status !== 'not_run' ? [row, activityRow] : [row];
-  result.passed = result.operations.every(operation => operation.status === 'pass');
+  if (row.status === 'pass') result.operations.push(people);
+  result.passed = row.status === 'pass' && !result.operations.some(operation => operation.status === 'fail');
   writeFileSync(join(out, 'result.json'), JSON.stringify(result, null, 2));
   writeFileSync(join(out, 'server.log'), log);
   rmSync(root, {recursive:true, force:true});
