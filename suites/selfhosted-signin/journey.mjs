@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
@@ -8,7 +8,8 @@ import https from 'node:https';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 
-const [archive, out, releaseTag] = process.argv.slice(2);
+// previousArchive is a package from before the setup link, for the upgrade row.
+const [archive, out, releaseTag, previousArchive] = process.argv.slice(2);
 const root = mkdtempSync(join(tmpdir(), 'harklight-owner-'));
 const freePort = () => new Promise(done => {
   const server = net.createServer();
@@ -24,6 +25,50 @@ const people = { name: 'SH-03 Invite a person, choose administrators, lock a per
 let log = '';
 
 let owner;
+// SH-04 and SH-05.
+const setupRows = [];
+
+const extract = (file, name) => {
+  const dir = join(root, name);
+  mkdirSync(dir);
+  execFileSync('tar', ['-xzf', resolve(file), '-C', dir]);
+  return join(dir, readdirSync(dir).find(entry => entry.startsWith('harklight-server-')));
+};
+
+// Bootstrap with one package's own tool; returns its last output line.
+const bootstrap = (pkg, state, origin) =>
+  execFileSync(join(pkg, 'bin/harklight-bootstrap'), [state, 'localhost', origin], { stdio: 'pipe' })
+    .toString().trim().split('\n').at(-1);
+
+// SH-04 and SH-05 start their own Servers, with scratch ports as above.
+async function startScratch(pkg, state) {
+  const [device, enroll, owner] = await Promise.all([freePort(), freePort(), freePort()]);
+  const launcher = `${state}.start.sh`;
+  writeFileSync(launcher, `#!/bin/bash\nset -e\nsource "${state}/server.env"\nexport ATTENTION_SERVER_PORT=${device} ATTENTION_SERVER_ENROLL_PORT=${enroll} ATTENTION_SERVER_OWNER_PORT=${owner}\nexec "${pkg}/bin/attention_server" start\n`);
+  server = spawn('bash', [launcher], { detached: true });
+  server.stdout.on('data', b => { log += b; }); server.stderr.on('data', b => { log += b; });
+  return { owner };
+}
+
+// A new browser profile with a passkey authenticator, waiting for the Server to answer.
+async function openBrowser(origin) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  const deadline = Date.now() + 60000;
+  while (true) {
+    try { await page.goto(origin); break; }
+    catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
+  }
+  return page;
+}
+
+const createStatus = (page, body) => page.evaluate(async body => {
+  const post = path => fetch(path, { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body) }).then(r => r.status);
+  return [await post('/sign-in/create/options'), await post('/sign-in/create/finish')];
+}, body);
 
 async function runJourney() {
   execFileSync('tar', ['-xzf', resolve(archive), '-C', root]);
@@ -40,13 +85,25 @@ async function runJourney() {
     return;
   }
 
+  // A published release may predate the setup link, so ask its own bootstrap.
+  // Every other build under test must print one.
+  const linked = !(version && releaseTag === `v${version[1]}`) ||
+    readFileSync(join(pkg, 'bin/harklight-bootstrap'), 'utf8').includes('/sign-in?setup=');
   const origin = `https://localhost:${await freePort()}`;
   // Use only the package's bootstrap, including its generated web settings.
-  execFileSync(join(pkg, 'bin/harklight-bootstrap'), [state, 'localhost', origin], { stdio: 'pipe' });
+  const lastLine = bootstrap(pkg, state, origin);
   const settings = readFileSync(join(state, 'server.env'), 'utf8');
   owner = /ATTENTION_SERVER_DASHBOARD_OWNER_PERSON=['"]?([0-9a-f-]{36})/.exec(settings)?.[1];
   assert.match(settings, /ATTENTION_SERVER_SIGN_IN_S1=1/);
   assert.match(settings, /ATTENTION_SERVER_DASHBOARD_PORT=/);
+  let setup = null;
+  if (linked) {
+    assert.ok(lastLine.startsWith(`${origin}/sign-in?setup=`), 'bootstrap ends with the setup link');
+    setup = new URL(lastLine).searchParams.get('setup');
+    assert.ok(setup.length >= 32);
+    assert.ok(!settings.includes(setup), 'server.env must not keep the secret');
+  }
+  const claimAt = linked ? lastLine : origin + '/sign-in';
   // Other listeners use independent scratch ports; the dashboard uses bootstrap's address.
   const ports = await Promise.all([freePort(), freePort(), freePort()]);
   const launcher = join(root, 'start.sh');
@@ -67,6 +124,17 @@ async function runJourney() {
     try { await page.goto(origin); break; }
     catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
   }
+  if (linked) {
+    // A visitor without the link, or with a wrong secret, cannot create the account.
+    for (const address of ['/sign-in', '/sign-in?setup=wrong']) {
+      await page.goto(origin + address);
+      await page.getByText('set up from the link the installer printed').waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Create a passkey', exact: true }).count(), 0);
+    }
+    assert.deepEqual(await createStatus(page, {}), [401, 401]);
+    assert.deepEqual(await createStatus(page, {setup: 'wrong'}), [401, 401]);
+    await page.goto(origin + '/sign-in');
+  }
   await page.getByRole('heading', { name: 'Create your Harklight account', exact: true }).waitFor();
   await page.getByRole('link', {name: 'Sign in with a one-time code', exact: true}).click();
   await page.getByRole('heading', {name: 'Sign in to Harklight', exact: true}).waitFor();
@@ -77,29 +145,43 @@ async function runJourney() {
   assert.equal(new URL(page.url()).searchParams.get('return'), 'app');
   assert.equal(new URL(page.url()).searchParams.get('transaction'), 'app-return-check');
   await page.getByLabel('One-time code').waitFor();
-  await page.goto(origin + '/sign-in');
+  await page.goto(claimAt);
   // A challenge issued while unclaimed must also be refused after the account is claimed.
-  const staleOptions = await page.evaluate(async () => (await fetch('/sign-in/create/options', { method: 'POST', headers: {'content-type': 'application/json'}, body: '{}' })).json());
+  const staleOptions = await page.evaluate(async body => (await fetch('/sign-in/create/options', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body) })).json(), setup ? {setup} : {});
   assert.ok(staleOptions.reference);
+  if (linked) {
+    // A genuine passkey made from the link is refused if its finish request lacks the secret.
+    await page.route('**/sign-in/create/finish', route => {
+      const { setup: dropped, ...body } = route.request().postDataJSON();
+      assert.equal(dropped, setup);
+      assert.ok(body.attestation);
+      return route.continue({ postData: JSON.stringify(body) });
+    });
+    const finished = page.waitForResponse('**/sign-in/create/finish');
+    await page.getByRole('button', { name: 'Create a passkey', exact: true }).click();
+    assert.equal((await finished).status(), 401);
+    await page.getByText('Passkey setup could not be completed.').waitFor();
+    await page.unroute('**/sign-in/create/finish');
+    await page.goto(claimAt);
+  }
   await page.getByRole('button', { name: 'Create a passkey', exact: true }).click();
   await page.waitForURL('**/inbox');
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Sign out', exact: true }).click();
   await page.waitForURL('**/sign-in?signed_out=1');
-  await page.goto(origin + '/sign-in');
+  // The used link now opens the ordinary sign-in page.
+  await page.goto(claimAt);
   await page.getByRole('heading', { name: 'Sign in to Harklight', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Create a passkey', exact: true }).count(), 0);
-  const refused = await page.evaluate(async reference => {
-    const post = (path, body) => fetch(path, { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body) }).then(r => r.status);
-    return [await post('/sign-in/create/options', {}), await post('/sign-in/create/finish', {reference})];
-  }, staleOptions.reference);
-  assert.deepEqual(refused, [401, 401]);
+  assert.deepEqual(await createStatus(page, {reference: staleOptions.reference, ...(setup && {setup})}), [401, 401]);
   const wrongCode = await page.evaluate(async () => (await fetch('/sign-in/code', { method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({code: 'WRONGWRONG'}) })).status);
   assert.equal(wrongCode, 401);
   await page.getByRole('button', { name: 'Use a passkey' }).click();
   await page.waitForURL('**/inbox');
-  row.status = 'pass'; row.detail = 'Packaged bootstrap enabled web sign-in; owner created and reused a passkey; claimed creation endpoints refused.';
+  row.status = 'pass'; row.detail = linked
+    ? 'Only the printed setup link created the owner; the link did nothing a second time; the passkey signed in again.'
+    : 'Packaged bootstrap enabled web sign-in; owner created and reused a passkey; claimed creation endpoints refused.';
   const ready = async () => {
     const deadline = Date.now() + 60000;
     while (true) {
@@ -107,7 +189,7 @@ async function runJourney() {
       catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 250)); }
     }
   };
-  await activityJourney(page, origin, async () => {
+  await activityJourney(page, origin, linked, async () => {
     // A second person, added the way the stack fixture adds one: an operator
     // bootstrap with their own owner certificate while the Server is stopped.
     const [cert, key] = [join(root, 'second.pem'), join(root, 'second.key')];
@@ -160,9 +242,65 @@ async function runJourney() {
     }
     people.duration_ms = Date.now() - began;
   }
+  if (!linked) return;
+  await stopServer();
+  await recoveryJourney(pkg);
+  await upgradeJourney(pkg);
 }
 
-async function activityJourney(page, origin, secondPerson) {
+async function scenario(name, run) {
+  const began = Date.now();
+  const entry = { name, areas: ['enroll', 'install'], status: 'fail', detail: '', duration_ms: null, evidence: null, stands_in: [] };
+  setupRows.push(entry);
+  try {
+    entry.detail = await run();
+    entry.status = 'pass';
+  } catch (error) {
+    entry.detail = error.stack;
+  } finally {
+    await stopServer();
+    entry.duration_ms = Date.now() - began;
+  }
+}
+
+async function recoveryJourney(pkg) {
+  await scenario('SH-04 Owner sign-in code claims a fresh Server without the setup link', async () => {
+    const dir = join(root, 'recovery');
+    const origin = `https://localhost:${await freePort()}`;
+    bootstrap(pkg, dir, origin);
+    const ports = await startScratch(pkg, dir);
+    const page = await openBrowser(origin);
+    const issued = execFileSync(join(pkg, 'bin/harklight'), ['owner', 'sign-in-code',
+      '--connect', '127.0.0.1', '--name', 'localhost', '--port', String(ports.owner),
+      '--ca', join(dir, 'tls/ca.pem'), '--cert', join(dir, 'owner/identity.pem'),
+      '--key', join(dir, 'owner/identity.key'),
+      '--person', readFileSync(join(dir, 'person-id'), 'utf8').trim()], { stdio: 'pipe' }).toString();
+    await page.getByRole('link', {name: 'Sign in with a one-time code', exact: true}).click();
+    await page.getByLabel('One-time code').fill(/One-time code: (\S+)/.exec(issued)[1]);
+    await page.getByRole('button', {name: 'Sign in', exact: true}).click();
+    await page.waitForURL('**/inbox');
+    return 'The owner code signed in with no setup secret.';
+  });
+}
+
+async function upgradeJourney(pkg) {
+  if (!previousArchive) return;
+  await scenario('SH-05 Never-claimed install from before the setup link is claimed as before after upgrade', async () => {
+    const previous = extract(previousArchive, 'previous');
+    const dir = join(root, 'upgrade');
+    const origin = `https://localhost:${await freePort()}`;
+    bootstrap(previous, dir, origin);
+    assert.doesNotMatch(readFileSync(join(dir, 'server.env'), 'utf8'), /SETUP_SECRET/);
+    await startScratch(pkg, dir);
+    const page = await openBrowser(origin);
+    await page.goto(origin + '/sign-in');
+    await page.getByRole('button', { name: 'Create a passkey', exact: true }).click();
+    await page.waitForURL('**/inbox');
+    return 'No setup secret on record; the address alone created the owner.';
+  });
+}
+
+async function activityJourney(page, origin, linked, secondPerson) {
   const activityStarted = Date.now();
   const response = await page.goto(origin + '/admin/activity');
   if (response.status() === 404) {
@@ -211,6 +349,15 @@ async function activityJourney(page, origin, secondPerson) {
       assert.equal(line.person_id, person);
       during(line.when_utc);
       assert.match(line.where_from, loopback);
+    }
+
+    if (linked) {
+      // Before the owner existed, five requests lacked the setup secret or had a
+      // wrong one (two for options, three to finish); each has its own line. The
+      // copy is newest first, so earlier lines follow the first set-up.
+      const claimed = copy.findIndex(record => record.what_happened === 'Signed in by setting up a first passkey');
+      assert.ok(claimed >= 0, 'the saved copy lacks the first passkey set-up');
+      assert.equal(copy.slice(claimed + 1).filter(record => record.what_happened === 'Sign-in failed: passkey set-up not accepted').length, 5);
     }
 
     const other = await secondPerson();
@@ -420,11 +567,16 @@ try {
 } finally {
   if (browser) await browser.close();
   await stopServer();
-  row.duration_ms = Date.now() - Date.parse(started) - (activityRow.duration_ms ?? 0) - (people.duration_ms ?? 0);
+  row.duration_ms = Date.now() - Date.parse(started) - (activityRow.duration_ms ?? 0) - (people.duration_ms ?? 0) -
+    setupRows.reduce((total, entry) => total + (entry.duration_ms ?? 0), 0);
   result.finished_at = new Date().toISOString(); // A Server too old for a journey leaves it out; one that should have run it does not.
   if (row.status === 'not_run') result.note = `SH-02 left out: ${row.detail}`;
   result.operations = activityApplies && row.status !== 'not_run' ? [row, activityRow] : [row];
   if (row.status === 'pass') result.operations.push(people);
+  result.operations.push(...setupRows);
+  if (row.status === 'pass' && !readFileSync(join(state, 'server.env'), 'utf8').includes('SETUP_SECRET')) {
+    result.note = [result.note, 'SH-04 and SH-05 left out: this Server prints no setup link.'].filter(Boolean).join(' ');
+  }
   result.passed = row.status === 'pass' && !result.operations.some(operation => operation.status === 'fail');
   writeFileSync(join(out, 'result.json'), JSON.stringify(result, null, 2));
   writeFileSync(join(out, 'server.log'), log);

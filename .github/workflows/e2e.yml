@@ -206,10 +206,13 @@ jobs:
               release_tag=$tag
             fi
           fi
+          # v0.2.80 predates the setup link: its never-claimed install must still
+          # be claimable after upgrade.
+          previous=$(lib/fetch.sh server v0.2.80 "$PWD/previous-server" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0)).file)')
           cd suites/selfhosted-signin
           npm ci
           npx playwright install --with-deps chromium
-          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin" "$release_tag"
+          node journey.mjs "$package" "$GITHUB_WORKSPACE/selfhosted-signin" "$release_tag" "$previous"
       - name: Record signup leg
         if: always()
         run: |
