@@ -40,6 +40,7 @@ README.
 | `HARKLIGHT_E2E_UPGRADE_WEB_DIST` | Cell C for the Web only. The stack runs the Server's bundled Web; this is the candidate's built `dist` folder. The suite signs in and leaves drafts in one browser profile, runs `stack upgrade --root R --server-package "$HARKLIGHT_E2E_SERVER_PACKAGE" --web "$HARKLIGHT_E2E_UPGRADE_WEB_DIST"`, then checks, in the same profile, that it is still signed in and the drafts are kept. Empty in every other leg |
 | `HARKLIGHT_E2E_PREVIOUS_APP_COMMIT` | Cell C for the app only. The harklight-app commit on public TestFlight (the tip of `public-testflight`). The suite builds that commit for the simulator itself, installs it on the simulator, makes its state, installs the candidate over it, relaunches and checks the old messages still show (UP-03). Empty in every other leg |
 | `HARKLIGHT_E2E_BASELINE_AGENT` | Cell C for an Agent only, read by the `tightbeam` adapter: the `harklight-agent` binary of the Agent release below the candidate, passed to the compatibility harness as `--baseline-agent-binary` (its `upgrade.*` checks) |
+| `HARKLIGHT_E2E_FOCUS_URL_SHOW` | The Web suite only. `1` in the Web's cell A, where the Web, Server and Agent under test all carry URL Show, so the suite includes its real URL Show journey. Unset in the other cells, where the suite leaves that journey out |
 | `HARKLIGHT_E2E_<NAME>` | Anything else a suite needs (a Web `dist` folder, a built app). Each suite documents the names it reads |
 
 **Who owns the stack.** The runner starts the stack (`up`) before the call and removes it (`down`)
@@ -135,6 +136,8 @@ but should be written whenever the suite knows them.
 | `operations[].checks` | Optional. The individual assertions, `{pass, detail}`, as in `compat/harklight` |
 | `passed` | `true` only if every row is `pass`. A `not_run` row counts against the result |
 | `note` | Optional. Why the suite left selected tests out because they do not apply to what is under test (a journey for a Server feature the Server under test predates). The runner shows it with the leg |
+
+The runner makes one exception when it reads this result: a `not_run` row whose `detail` names `HARKLIGHT_E2E_CLAUDE` (the Agent's AG-20 and AG-21 on a runner with no Claude Code) does not fail the leg. A leg whose other rows all pass is passed, and its note names the journeys that did not run. Any other `not_run` row still fails the leg.
 
 ## Exit code
 
