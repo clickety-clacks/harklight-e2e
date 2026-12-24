@@ -127,7 +127,7 @@ What a run does:
    | `agent` | The Agent suite (`e2e/run`) | harklight-agent |
    | `web` | The Web suite in Chromium (`e2e/run`) | harklight-web |
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
-   | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
+   | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test; a full run also runs its long scenarios (direct-sends, shared-feed, and decision-relay where the harness has it), one row each ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
    | `guidance` | The Server's guidance check: fails when agent-facing Server code changed and its guidance did not ([adapter](suites/guidance/run)) | harklight-server `e2e/guidance-check` |
    | `mixed-version` | Clients of different API versions on one stack and one account, with Seen (viewed) switched on (MV journeys, [suite](suites/mixed-version/run)) | this repository |
    | `mixed-version-seen-off` | The same journeys on a Server with its default settings, Seen off (MV-01..MV-04) | this repository |

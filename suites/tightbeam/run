@@ -4,8 +4,10 @@
 Run from a checkout of the tightbeam repository that carries compat/harklight. It calls that checkout's
 compat/harklight/run.sh unchanged with the current Tightbeam release, the Agent under test and the Server
 under test (cell A), exactly as compat/harklight/action.yml does, and turns each scenario in its
-result.json into one row. The harness brings up its own Server, so the runner starts no stack for this
-leg. Owned by Tightbeam; this file only calls it.
+result.json into one row. In a full run it also runs the harness's long scenarios (direct-sends, shared-feed,
+and decision-relay where the harness at that tag has it), each alone with --scenario, as one row per scenario.
+The harness brings up its own Server, so the runner starts no stack for this leg. Owned by Tightbeam; this file
+only calls it.
 """
 import json, os, re, shutil, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -113,30 +115,69 @@ if current_agent != parts["agent"].get("tag"):
     if not found:
         stop(f"no harklight-agent binary in the current Agent {current_agent} package")
     args += ["--person-binary", found[0]]
-# The harness keeps its whole scratch gateway under --out, so run it in a scratch folder and keep only what
-# Tightbeam's own action keeps: result.json and logs/ (file names made safe for an artifact upload).
-scratch = os.path.join(work, "out")
-code = c2.sh(["bash", "compat/harklight/run.sh", *args, "--out", scratch], log)
-out = os.path.join(a.out, "compat")
-os.makedirs(os.path.join(out, "logs"), exist_ok=True)
-if os.path.exists(os.path.join(scratch, "result.json")):
-    shutil.copy(os.path.join(scratch, "result.json"), out)
-for base, _, files in os.walk(os.path.join(scratch, "logs")):
-    for name in files:
-        rel = os.path.relpath(os.path.join(base, name), os.path.join(scratch, "logs"))
-        dest = os.path.join(out, "logs", re.sub(r'[":<>|*?\r\n]', "_", rel))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        shutil.copy(os.path.join(base, name), dest)
-shutil.rmtree(work, ignore_errors=True)
 
-try:
-    compat = json.load(open(os.path.join(out, "result.json")))
-except (OSError, ValueError):
+
+def harness(extra, folder):
+    """Run the harness once. It keeps its whole scratch gateway under --out, so run it in a scratch folder and
+    keep only what Tightbeam's own action keeps: result.json and logs/ (file names made safe for an artifact
+    upload). Returns the exit status and the parsed result.json, or None."""
+    scratch = os.path.join(work, "out-" + folder)
+    code = c2.sh(["bash", "compat/harklight/run.sh", *args, *extra, "--out", scratch], log)
+    out = os.path.join(a.out, folder)
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    if os.path.exists(os.path.join(scratch, "result.json")):
+        shutil.copy(os.path.join(scratch, "result.json"), out)
+    for base, _, files in os.walk(os.path.join(scratch, "logs")):
+        for name in files:
+            rel = os.path.relpath(os.path.join(base, name), os.path.join(scratch, "logs"))
+            dest = os.path.join(out, "logs", re.sub(r'[":<>|*?\r\n]', "_", rel))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy(os.path.join(base, name), dest)
+    shutil.rmtree(scratch, ignore_errors=True)
+    try:
+        return code, json.load(open(os.path.join(out, "result.json")))
+    except (OSError, ValueError):
+        return code, None
+
+
+code, compat = harness([], "compat")
+if compat is None:
+    shutil.rmtree(work, ignore_errors=True)
     stop(f"the compatibility harness exited {code} without a readable result.json", status="fail")
 res.doc["versions"].update({k: v for k, v in (compat.get("versions") or {}).items() if isinstance(v, str)})
 rows = [c2.row(f"TB {op['name']}", ["tightbeam"], status=op["status"], detail=op.get("detail", ""),
                evidence="compat/logs/", checks=op.get("checks", [])) for op in compat.get("operations", [])]
 if code != 0 and all(r["status"] == "pass" for r in rows):
     rows.append(c2.row(NAME, ["tightbeam"], status="fail", detail=f"the harness exited {code} although every scenario passed"))
-res.set_rows(rows or [c2.row(NAME, ["tightbeam"], status="fail", detail="the harness reported no scenarios")])
+rows = rows or [c2.row(NAME, ["tightbeam"], status="fail", detail="the harness reported no scenarios")]
+res.set_rows(rows)
+
+# A full run (select full or prerelease) also runs the long scenarios, each alone, one row per scenario. A
+# scenario the harness at this Tightbeam tag does not have yet (decision-relay before it lands) is left out.
+if t.get("kind") == "full":
+    source = open("compat/harklight/harness.py").read()
+    for scenario in ("direct-sends", "shared-feed", "decision-relay"):
+        if f'"{scenario}"' not in source:
+            continue
+        name = f"TB scenario {scenario}"
+        rows.append(c2.row(name, ["tightbeam"]))
+        res.set_rows(rows)
+        long_code, result = harness(["--scenario", scenario], scenario)
+        if result is None:
+            row = c2.row(name, ["tightbeam"], status="fail", evidence=f"{scenario}/logs/",
+                         detail=f"the harness exited {long_code} without a readable result.json")
+        else:
+            ops = result.get("operations", [])
+            bad = [op for op in ops if op.get("status") != "pass"]
+            passed = long_code == 0 and ops and not bad
+            detail = (f"{len(ops)} operations passed" if passed else
+                      "; ".join(f"{op['name']} {op.get('status')}: {op.get('detail', '')}" for op in bad)
+                      or f"the harness exited {long_code}" + ("" if ops else " and reported no operations"))
+            row = c2.row(name, ["tightbeam"], status="pass" if passed else "fail", detail=detail,
+                         evidence=f"{scenario}/logs/",
+                         checks=[{"pass": op.get("status") == "pass", "detail": f"{op['name']}: {op.get('detail', '')}"}
+                                 for op in ops])
+        rows[-1] = row
+        res.set_rows(rows)
+shutil.rmtree(work, ignore_errors=True)
 sys.exit(res.finish())
