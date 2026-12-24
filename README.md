@@ -124,7 +124,7 @@ What a run does:
 
    | Leg | Runs | Tests from |
    |---|---|---|
-   | `agent` | The Agent suite (`e2e/run`) | harklight-agent |
+   | `agent` | The Agent suite (`e2e/run`). Its real Claude Code journeys (AG-20, AG-21, AG-21b) run only where a `claude` CLI and the test Claude key (`$TB_E2E_KEYS/claude`, kind `api_key`) are present; AG-21b uses the Claude Code plugin at `HARKLIGHT_E2E_CLAUDE_PLUGIN_REF` (default `main`), recorded in the leg's note | harklight-agent |
    | `web` | The Web suite in Chromium (`e2e/run`) | harklight-web |
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test; a full run also runs its long scenarios (direct-sends, shared-feed, and decision-relay where the harness has it), one row each ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
