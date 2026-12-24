@@ -234,7 +234,7 @@ fi
 #    repository inside the checked-out repository of the existing check.
 stage="suite"
 # The Web's real URL Show journey runs in the Web's cell A: the Web candidate against the candidate Server and Agent,
-# which all carry URL Show. Left unset it is silently left out of the Web suite.
+# which all carry URL Show (the current releases, unless the tuple names older ones). Left unset it is silently left out of the Web suite.
 url_show=""; [[ $(L suite) == web && $(L cell) == A ]] && url_show=1
 entry=$(L entry) adapter=$(L adapter)
 if [[ -n $adapter ]]; then runner=$here/../suites/$adapter/run; else runner=./e2e/run; fi
@@ -260,10 +260,11 @@ else
   else
     # A suite counts every not_run row against `passed` (contract C2). One kind of row is not a failure of what is
     # under test: a journey that needs Claude Code (AG-20, AG-21) when this runner carries none, which says so in its
-    # detail. A leg whose only non-pass rows are of that kind passed; the rows stay not_run in the report.
+    # detail. A suite that finished, with at least one such row and every other row passing, passed; the rows stay
+    # not_run in the report. A suite that did not finish (no finished_at) keeps its own verdict.
     node -e 'let r; try { r = JSON.parse(require("fs").readFileSync(process.argv[1])); } catch { process.exit(2); }
       const rows = r.operations ?? [], optional = o => o.status === "not_run" && /HARKLIGHT_E2E_CLAUDE/.test(o.detail ?? "");
-      process.exit(r.passed === true || (rows.length > 0 && rows.every(o => o.status === "pass" || optional(o))) ? 0 : 1)' "$out/result/result.json"
+      process.exit(r.passed === true || (r.finished_at != null && rows.some(optional) && rows.every(o => o.status === "pass" || optional(o))) ? 0 : 1)' "$out/result/result.json"
     case $? in
       0) status=passed
          # No test in the suite matches the selection: the leg ran nothing, so it is not_run, never passed.
@@ -277,7 +278,7 @@ else
     suite_note=$(node -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1])).note ?? "")); } catch {}' "$out/result/result.json")
     [[ -n $suite_note ]] && leg_note=${leg_note:+$leg_note; }$suite_note
     # Name the journeys left unrun for want of Claude Code, so a passed leg does not hide that they did not run.
-    claude_note=$(node -e 'try { const r = JSON.parse(require("fs").readFileSync(process.argv[1])); if (r.passed !== true) { const n = (r.operations ?? []).filter(o => o.status === "not_run" && /HARKLIGHT_E2E_CLAUDE/.test(o.detail ?? "")).map(o => o.name.split(" ")[0]); if (n.length) process.stdout.write("Not run, no Claude Code on this runner: " + n.join(", ")); } } catch {}' "$out/result/result.json")
+    claude_note=$(node -e 'try { const r = JSON.parse(require("fs").readFileSync(process.argv[1])); if (r.passed !== true) { const n = (r.operations ?? []).filter(o => o.status === "not_run" && /HARKLIGHT_E2E_CLAUDE/.test(o.detail ?? "")).map(o => o.name.split(" ")[0]); if (n.length) process.stdout.write("Not run, no Claude Code (or tmux) on this runner: " + n.join(", ")); } } catch {}' "$out/result/result.json")
     [[ $status == passed && -n $claude_note ]] && leg_note=${leg_note:+$leg_note; }$claude_note
   fi
 fi
