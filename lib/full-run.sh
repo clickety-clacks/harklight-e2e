@@ -171,6 +171,8 @@ launch() (
       const inputs = ["server=" + (p.server.tag ?? p.server.commit), "agent=" + (p.agent.tag ?? p.agent.commit),
         "web=" + web, "select=" + select];
       if (mode === "run") inputs.push("hosted_ref=" + p.hosted.ref, "hosted_ios_app=" + p.app.commit, "customer_journeys=true");
+      // The released Tightbeam that the Hosted Tightbeam journey installs.
+      if (p.tightbeam?.tag) inputs.push("tightbeam=" + p.tightbeam.tag);
       console.log(inputs.join("\n"));' "$tuple/tuple.json" "$mode" "$suite_select")
     local args=()
     while IFS= read -r line; do args+=("$line"); done <<<"$inputs"
@@ -181,6 +183,16 @@ launch() (
       hosted_ref=$(node -e 'process.stdout.write(require(process.argv[1]).parts.hosted.ref ?? "")' "$tuple/tuple.json")
       ref=${hosted_ref:-main}
     fi
+    # A Hosted ref from before the leg took a tightbeam input would refuse it.
+    # Leave the input out only when the workflow file was read and lacks it.
+    local leg
+    if leg=$(gh api "repos/$HOSTED/contents/.github/workflows/e2e-leg.yml?ref=$ref" --jq .content | base64 -d) \
+      && ! grep -q '^      tightbeam:$' <<<"$leg"; then
+      local kept=()
+      for line in "${args[@]}"; do [[ $line == tightbeam=* ]] || kept+=("$line"); done
+      args=("${kept[@]}")
+    fi
+    echo "Hosted inputs: ${args[*]}" >&2
     hosted_run=$(dispatch "$HOSTED" e2e-leg.yml "$ref" "${args[@]}" "correlation=$public_run")
     echo "Hosted run: https://github.com/$HOSTED/actions/runs/$hosted_run" >&2
   fi
