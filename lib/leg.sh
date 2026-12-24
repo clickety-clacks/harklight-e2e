@@ -230,6 +230,28 @@ if [[ $(L stack) == true ]]; then
 
 fi
 
+# 5b. The Agent suite's real Claude Code journeys (AG-20, AG-21, AG-21b) run where a `claude` CLI and the test
+#     Claude key are present: $TB_E2E_KEYS/claude holds the key (.credentials.json) and its kind. AG-21b installs
+#     the Claude Code plugin at HARKLIGHT_E2E_CLAUDE_PLUGIN_REF (default: main).
+claude_env=()
+keys=${TB_E2E_KEYS:+$TB_E2E_KEYS/claude}
+if [[ $(L suite) == agent && -n $keys && -f $keys/.credentials.json ]] && command -v claude >/dev/null; then
+  stage="claude"
+  if [[ $(cat "$keys/kind" 2>/dev/null) != api_key ]]; then
+    leg_note=${leg_note:+$leg_note; }"the Claude Code journeys did not run: the test Claude credential is not an api_key"
+  else
+    claude_env=(HARKLIGHT_E2E_CLAUDE="$(command -v claude)" ANTHROPIC_API_KEY="$(<"$keys/.credentials.json")")
+    plugin_ref=${HARKLIGHT_E2E_CLAUDE_PLUGIN_REF:-main}
+    if git clone -q https://github.com/clickety-clacks/harklight-claude-plugin "$work/claude-plugin" >>"$log" 2>&1 \
+      && git -C "$work/claude-plugin" checkout -q "$plugin_ref" >>"$log" 2>&1; then
+      claude_env+=(HARKLIGHT_E2E_CLAUDE_PLUGIN="$work/claude-plugin")
+      leg_note=${leg_note:+$leg_note; }"Claude Code plugin $plugin_ref at $(git -C "$work/claude-plugin" rev-parse HEAD)"
+    else
+      echo "LEG NOTE could not check out harklight-claude-plugin $plugin_ref" >>"$log"
+    fi
+  fi
+fi
+
 # 6. Run the suite, if its repository has one yet. An adapter leg runs suites/<adapter>/run from this
 #    repository inside the checked-out repository of the existing check.
 stage="suite"
@@ -249,7 +271,7 @@ else
       HARKLIGHT_E2E_TUPLE=$tuple HARKLIGHT_E2E_LIB=$here HARKLIGHT_E2E_LEG=$leg HARKLIGHT_E2E_CELL=$(L cell) \
       HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE=$upgrade_server_pkg HARKLIGHT_E2E_UPGRADE_WEB_DIST=${upgrade_web_dist:-} HARKLIGHT_E2E_WEB_DIST=${web_dist:-} \
       HARKLIGHT_E2E_PREVIOUS_APP_COMMIT=$(L 'previous_app?.commit') HARKLIGHT_E2E_BASELINE_AGENT=$baseline_bin \
-      "$runner" --stack "$root/stack.json" --select "$(q "t.legs.find(l=>l.leg===\"$leg\").select ?? t.suite_select")" --out "$out/result" ) \
+      env ${claude_env[@]+"${claude_env[@]}"} "$runner" --stack "$root/stack.json" --select "$(q "t.legs.find(l=>l.leg===\"$leg\").select ?? t.suite_select")" --out "$out/result" ) \
     >"$out/logs/suite.log" 2>&1
   exit_code=$?
   if [[ ! -f $out/result/result.json ]]; then status=error detail="the suite exited $exit_code without writing result.json"
