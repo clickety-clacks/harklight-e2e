@@ -247,7 +247,7 @@ if [[ $(L suite) == agent && -n $keys && -f $keys/.credentials.json ]] && comman
       claude_env+=(HARKLIGHT_E2E_CLAUDE_PLUGIN="$work/claude-plugin")
       leg_note=${leg_note:+$leg_note; }"Claude Code plugin $plugin_ref at $(git -C "$work/claude-plugin" rev-parse HEAD)"
     else
-      echo "LEG NOTE could not check out harklight-claude-plugin $plugin_ref" >>"$log"
+      leg_note=${leg_note:+$leg_note; }"AG-21b did not run: could not check out harklight-claude-plugin $plugin_ref"
     fi
   fi
 fi
