@@ -184,9 +184,10 @@ launch() (
       ref=${hosted_ref:-main}
     fi
     # A Hosted ref from before the leg took a tightbeam input would refuse it.
+    # Leave the input out only when the workflow file was read and lacks it.
     local leg
-    leg=$(gh api "repos/$HOSTED/contents/.github/workflows/e2e-leg.yml?ref=$ref" --jq .content | base64 -d) || leg=""
-    if ! grep -q '^      tightbeam:$' <<<"$leg"; then
+    if leg=$(gh api "repos/$HOSTED/contents/.github/workflows/e2e-leg.yml?ref=$ref" --jq .content | base64 -d) \
+      && ! grep -q '^      tightbeam:$' <<<"$leg"; then
       local kept=()
       for line in "${args[@]}"; do [[ $line == tightbeam=* ]] || kept+=("$line"); done
       args=("${kept[@]}")
