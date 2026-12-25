@@ -128,6 +128,7 @@ What a run does:
    | `web` | The Web suite in Chromium (`e2e/run`) | harklight-web |
    | `upgrade` | The Server's release history check: published 0.1.49, upgraded through 0.2.16 to the Server under test, then the bundled Web reads the upgraded history ([adapter](suites/upgrade/run)) | harklight-server `scripts/history-continuity` |
    | `tightbeam` | Tightbeam's named compatibility scenarios against the Agent and Server under test; a full run also runs its long scenarios (direct-sends, shared-feed, and decision-relay where the harness has it), one row each ([adapter](suites/tightbeam/run)) | tightbeam `compat/harklight` |
+   | `people-relay` | Tightbeam's packaged people relay, with the Agent it bundles, against the Server under test: shared and group messages, revisions, answers, Chat and replay ([adapter](suites/people-relay/run)) | tightbeam `packaging/smoke/named-relay` |
    | `guidance` | The Server's guidance check: fails when agent-facing Server code changed and its guidance did not ([adapter](suites/guidance/run)) | harklight-server `e2e/guidance-check` |
    | `mixed-version` | Clients of different API versions on one stack and one account, with Seen (viewed) switched on (MV journeys, [suite](suites/mixed-version/run)) | this repository |
    | `mixed-version-seen-off` | The same journeys on a Server with its default settings, Seen off (MV-01..MV-04) | this repository |
@@ -147,7 +148,7 @@ What a run does:
    sha256. The Agent is its released macOS build. The app suite builds the app for the simulator itself,
    unsigned. For the app, "current" is the tip of the `public-testflight` branch.
 
-   The `upgrade`, `tightbeam` and `guidance` legs run existing checks unchanged through a small adapter in
+   The `upgrade`, `tightbeam`, `people-relay` and `guidance` legs run existing checks unchanged through a small adapter in
    [`suites/`](suites) that writes their results as `result.json`. Those checks start their own
    Servers (the guidance check needs none), so the runner starts no stack for them.
 3. **report** merges every leg into `e2e-report.json` and `summary.md` (the run's summary page), in

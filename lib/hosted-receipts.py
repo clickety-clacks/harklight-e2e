@@ -21,7 +21,7 @@ JOBS = {
     },
 }
 STATES = {"present", "missing", "invalid", "skipped"}
-AREAS = set("enroll send answer chat feed files inbox fyi-progress focus-priority push shared-groups mcp hosted-account hosted-billing hosted-onboarding upgrade install tightbeam guidance api-version".split())
+AREAS = set("enroll send answer chat feed files inbox fyi-progress focus-priority push shared-groups mcp hosted-account hosted-billing hosted-onboarding upgrade install tightbeam people-relay guidance api-version".split())
 STATUS = {"pass", "fail", "not_run"}
 VERSION_KEYS = {"server", "agent", "web", "app", "hosted", "tightbeam", "pack"}
 PIN = r"(?:unknown|(?:bundled with server )?v?[0-9]+(?:[.][0-9]+){1,3}(?:[-+][A-Za-z0-9.]+)?|[0-9a-f]{7,64})"

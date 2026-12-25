@@ -24,6 +24,7 @@ exactly these names. The machine-readable copy is [`areas.json`](areas.json); th
 | `upgrade` | Moving from a previous release to the candidate with data intact: Server store, Agent state, Web bundle, app over the public build |
 | `install` | Installing a part from its published package |
 | `tightbeam` | Tightbeam talking to Harklight through its gateway: the compatibility scenarios |
+| `people-relay` | Tightbeam's optional people relay: an agent's shared and group messages to people, their answers and Chat coming back |
 | `guidance` | Agent-facing code changing together with the guidance agents read about it (skills, the last-updated date) |
 | `api-version` | The API version a client declares and the Server applies: resolving it, the version on every reply, and clients of different versions on one account ([api-versions.md](api-versions.md)) |
 

@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""The `people-relay` area: Tightbeam's packaged people relay, run as a leg (contract C2).
+
+Run from a checkout of the tightbeam repository that carries packaging/smoke/named-relay/run-pair.sh. It calls
+that script unchanged with the Tightbeam release and the Server under test, and turns each PASS line it prints
+into one row. The relay runs the Agent its package bundles, so the Agent under test is not used. The script
+starts its own Servers, so the runner starts no stack for this leg. Owned by Tightbeam; this file only calls it.
+"""
+import os, shutil, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+# The rows are shared and group messages too, so a Server change to those selects this leg.
+AREAS = ["people-relay", "shared-groups"]
+NAME = "PR people relay"
+
+a = c2.options()
+if not any(c2.selected(a.select, area) for area in AREAS):
+    sys.exit(c2.empty(a, "people-relay"))
+
+parts = c2.tuple_doc()["parts"]
+work = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "e2e-people-relay")
+shutil.rmtree(work, ignore_errors=True)
+log = os.path.join(a.out, "people-relay.log")
+res = c2.Result(a, "people-relay", {part: parts[part].get("version") for part in ("server", "tightbeam")},
+                {"main": {"version": parts["server"].get("version"), "package_sha256": None, "source_commit": None}},
+                [c2.row(NAME, AREAS)])
+
+package = c2.fetch("tightbeam", parts["tightbeam"]["tag"], os.path.join(work, "tightbeam"), log)
+if not package:
+    res.set_rows([c2.row(NAME, AREAS, detail=f"could not fetch Tightbeam {parts['tightbeam']['tag']}")])
+    sys.exit(res.finish())
+
+code = c2.sh(["bash", "packaging/smoke/named-relay/run-pair.sh", package,
+              os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"], os.path.join(a.out, "pair")], log)
+shutil.rmtree(work, ignore_errors=True)
+with open(log, errors="replace") as f:
+    # The relay runs once with groups on and once with them off, so a check both make appears once here.
+    passed = list(dict.fromkeys(line[5:].strip() for line in f if line.startswith("PASS ")))
+rows = [c2.row(f"PR {name}", AREAS, status="pass", detail="", evidence="pair/") for name in passed]
+if code != 0 or not rows:
+    rows.append(c2.row(NAME, AREAS, status="fail", evidence="people-relay.log",
+                       detail=f"run-pair.sh exited {code} after {len(rows)} passing checks; see people-relay.log"))
+res.set_rows(rows)
+sys.exit(res.finish())

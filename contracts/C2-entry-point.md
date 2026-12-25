@@ -119,7 +119,7 @@ but should be written whenever the suite knows them.
 | Field | Meaning |
 |---|---|
 | `schema` | `1`. Fields are only ever added |
-| `suite` | The suite's name: `agent`, `web`, `ios-iphone`, `ios-ipad`, `app-lib`, `hosted`, `tightbeam`, `upgrade`, `install`, `pack` |
+| `suite` | The suite's name: `agent`, `web`, `ios-iphone`, `ios-ipad`, `app-lib`, `hosted`, `tightbeam`, `people-relay`, `upgrade`, `install`, `pack` |
 | `suite_commit` | The commit of the test code that ran. A driver's tests come from that driver's own version: the released Agent's tests run at the released Agent's tag |
 | `select` | `"all"`, or the list of area names as given |
 | `versions` | Version of every part the suite exercised, keyed by part: `server`, `agent`, `web`, `app`, `hosted`, `tightbeam`, `pack`. Use the commit when a part is not a release |
