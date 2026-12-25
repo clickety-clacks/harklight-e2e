@@ -18,7 +18,7 @@ snapshots on reports".
 
 Whether the journey applies is decided from the builds under test (FEATURES), never from the behaviour it checks.
 """
-import base64, http.client, json, os, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, http.client, json, os, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import c2
 
@@ -69,12 +69,18 @@ def identity(name):
     raise KeyError(f"no identity {name} in stack.json")
 
 
-def cli(name, *args):
-    """Runs the Agent CLI under test as an enrolled identity; returns its parsed JSON output."""
+def run_cli(name, *args):
+    """Runs the Agent CLI under test as an enrolled identity."""
     ident = identity(name)
     p = subprocess.run([ident["agent"], *args], env={**os.environ, **ident["env"]}, capture_output=True, text=True,
                        timeout=60)
     say(f"{name} $ harklight-agent {' '.join(args)} -> {p.returncode}\n{p.stdout[-3000:]}{p.stderr[-2000:]}")
+    return p
+
+
+def cli(name, *args):
+    """Runs the Agent CLI under test; returns its parsed JSON output, or raises when it does not commit."""
+    p = run_cli(name, *args)
     if p.returncode != 0:
         raise RuntimeError(f"harklight-agent {args[0]} exited {p.returncode}: {p.stderr.strip()[-300:]}")
     return json.loads(p.stdout)
@@ -129,10 +135,24 @@ def ps01(check):
     def stamps(item_id, revision=None):
         return [stamp(s) for s in segments(item_id, revision)[0]]
 
-    sent = cli("ps-bot", "send", "--session", "new", "--sender-id", "app:e2e/progress-steps", "--type", "progress",
-               "--title", "Import the catalogue", "--progress", "20", "--progress-stage", "Import",
-               "--progress-plan-json", json.dumps({"steps": ["Import", "Verify", "Ship"], "current_step": "Import"}))
-    item, session = sent["item_id"], sent["session_handle"]
+    session, title = str(uuid.uuid4()), "Import the catalogue"
+    p = run_cli("ps-bot", "send", "--session", session, "--sender-id", "app:e2e/progress-steps", "--type", "progress",
+                "--title", title, "--progress", "20", "--progress-stage", "Import",
+                "--progress-plan-json", json.dumps({"steps": ["Import", "Verify", "Ship"], "current_step": "Import"}))
+    check(p.returncode == 0, f"1. the Agent's planned Progress send commits: exit {p.returncode} {p.stderr.strip()[-200:]}")
+    if p.returncode == 0:
+        item = json.loads(p.stdout)["item_id"]
+    else:
+        # Carry on with the rest of the journey on the item the Server saved, so every step is still reported.
+        op = (json.loads(p.stdout or "{}") or {}).get("op_id")
+        if op:
+            run_cli("ps-bot", "abandon", "--op-id", op)
+        _, inbox = device.get("/v2/inbox")
+        found = [i["item_id"] for i in (inbox or {}).get("items", []) if title in ((i.get("message") or {}).get("title"), i.get("title"))]
+        if not found:
+            check(False, "1. the person's inbox has no item for the planned Progress send")
+            return
+        item = found[0]
 
     def report(percent, stage, plan=None):
         args = ["progress", "--session", session, "--request", item]
