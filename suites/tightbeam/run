@@ -99,22 +99,32 @@ args = ["--tightbeam-package", package, "--agent-binary", os.environ["HARKLIGHT_
 # Version cell C for an Agent: the harness's in-place upgrade from the Agent release below the candidate, and back.
 if os.environ.get("HARKLIGHT_E2E_BASELINE_AGENT"):
     args += ["--baseline-agent-binary", os.environ["HARKLIGHT_E2E_BASELINE_AGENT"]]
-# An Agent older than the current release may lack the person commands; the current Agent plays the person.
-current_agent = json.loads(subprocess.run(["node", f"{os.environ['HARKLIGHT_E2E_LIB']}/window.mjs", "agent", "--current"],
-                                          capture_output=True, text=True).stdout or "[{}]")[0].get("tag")
+
+
+def agent_binary(tag, folder):
+    """Fetch and unpack the Agent release at tag; return (its harklight-agent binary, None) or (None, why not)."""
+    package = c2.fetch("agent", tag, os.path.join(work, folder), log)
+    if not package:
+        return None, f"could not fetch the Agent {tag}"
+    if c2.sh(["tar", "-xzf", package, "-C", os.path.dirname(package)], log):
+        return None, f"could not unpack the Agent {tag}"
+    found = subprocess.run(["find", os.path.dirname(package), "-type", "f", "-name", "harklight-agent"],
+                           capture_output=True, text=True).stdout.split()
+    return (found[0], None) if found else (None, f"no harklight-agent binary in the Agent {tag} package")
+
+
+# The Agent support window, oldest first: the previous release, then the current one.
+agent_window = [r.get("tag") for r in json.loads(subprocess.run(
+    ["node", f"{os.environ['HARKLIGHT_E2E_LIB']}/window.mjs", "agent"], capture_output=True, text=True).stdout or "[]")]
+current_agent = agent_window[-1] if agent_window else None
 if not current_agent:
     stop("could not resolve the current Agent release")
+# An Agent older than the current release may lack the person commands; the current Agent plays the person.
 if current_agent != parts["agent"].get("tag"):
-    person = c2.fetch("agent", current_agent, os.path.join(work, "person"), log)
+    person, why = agent_binary(current_agent, "person")
     if not person:
-        stop(f"could not fetch the current Agent {current_agent} to act as the person")
-    if c2.sh(["tar", "-xzf", person, "-C", os.path.dirname(person)], log):
-        stop(f"could not unpack the current Agent {current_agent}")
-    found = subprocess.run(["find", os.path.dirname(person), "-type", "f", "-name", "harklight-agent"],
-                           capture_output=True, text=True).stdout.split()
-    if not found:
-        stop(f"no harklight-agent binary in the current Agent {current_agent} package")
-    args += ["--person-binary", found[0]]
+        stop(f"{why} to act as the person")
+    args += ["--person-binary", person]
 
 # Harklight Server 0.2.70 refuses `session end` on purpose (403 session_end_disabled; the Agent exits 2 and the
 # conversation stays available). Tightbeam's harness at later tags accepts that refusal; a harness from
@@ -186,7 +196,19 @@ if t.get("kind") == "full":
         name = f"TB scenario {scenario}"
         rows.append(c2.row(name, ["tightbeam"]))
         res.set_rows(rows)
-        long_code, result = harness(["--scenario", scenario], scenario)
+        extra = ["--scenario", scenario]
+        # direct-sends runs both Agents of the support window side by side: the one under test and the other
+        # one (the current release for an older or candidate Agent, the previous release for the current one).
+        # Cell C already passes its baseline Agent.
+        if scenario == "direct-sends" and "--baseline-agent-binary" not in args:
+            other = current_agent if current_agent != parts["agent"].get("tag") else agent_window[0]
+            baseline, why = agent_binary(other, "baseline")
+            if not baseline:
+                rows[-1] = c2.row(name, ["tightbeam"], status="fail", detail=f"{why} to run beside the Agent under test")
+                res.set_rows(rows)
+                continue
+            extra += ["--baseline-agent-binary", baseline]
+        long_code, result = harness(extra, scenario)
         if result is None:
             row = c2.row(name, ["tightbeam"], status="fail", evidence=f"{scenario}/logs/",
                          detail=f"the harness exited {long_code} without a readable result.json")
