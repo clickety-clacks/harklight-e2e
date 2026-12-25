@@ -132,6 +132,7 @@ What a run does:
    | `guidance` | The Server's guidance check: fails when agent-facing Server code changed and its guidance did not ([adapter](suites/guidance/run)) | harklight-server `e2e/guidance-check` |
    | `mixed-version` | Clients of different API versions on one stack and one account, with Seen (viewed) switched on (MV journeys, [suite](suites/mixed-version/run)) | this repository |
    | `mixed-version-seen-off` | The same journeys on a Server with its default settings, Seen off (MV-01..MV-04) | this repository |
+   | `progress-steps` | The Agent sends and updates a planned Progress bar; each new report carries the plan's current step and the revision of its own save, earlier stamps stay, a plan-only edit stamps nothing (PS-01, [suite](suites/progress-steps/run)) | this repository |
 
    The Mac legs, one after another in a single job on one standard `xcode-27` runner, so a run takes one
    of the organisation's few concurrent macOS runners (a failing leg reports and the next one runs):

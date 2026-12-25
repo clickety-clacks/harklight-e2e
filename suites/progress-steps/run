@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Progress step snapshots (PS): the Server saves the active plan step on each new Progress report (contract C2).
+
+The runner starts the stack; this suite enrols one agent and one device of the stack's first person, drives the
+real Agent CLI under test (`send` and `progress`), and reads what the person's device sees (`GET /v2/items/{id}`
+and `GET /v2/items/{id}/revisions/{n}`). The Server contract is harklight-server docs/progress-plan.md, "Step
+snapshots on reports".
+
+  PS-01  A Progress bar sent with a plan, then updated:
+           1. `send` with a plan and current_step Import: the first report is stamped Import, revision 1.
+           2. `progress` with a new report and current_step Verify: the new report is stamped Verify, revision 2,
+              and the first report keeps its stamp although the Agent rebuilt the segments.
+           3. `progress` with only a plan edit (current_step Ship): no report is added and nothing is stamped.
+           4. `progress` with a new report and no plan edit: the report is stamped Ship with revision 4, the
+              revision of its own save, not 3, the revision of the plan-only edit.
+           5. `progress` with a new report that clears current_step: the report has no stamp.
+         Every earlier stamp is unchanged at every step, and revision 1 still holds only its own stamp (no backfill).
+
+Whether the journey applies is decided from the builds under test (FEATURES), never from the behaviour it checks.
+"""
+import base64, http.client, json, os, socket, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+AREA = "fyi-progress"
+PS01 = "PS-01 each new Progress report saves the plan's current step and the revision of its own save"
+JOURNEYS = [(PS01, [AREA])]
+
+# `first_release` is the first published release that carries the feature (null until it ships); `path` and
+# `contains` show it in the source at any ref.
+FEATURES = {
+    "server-step-snapshots": {"part": "server", "repository": "harklight-server", "first_release": None,
+                              "path": "lib/attention_server/client_api/progress_plan.ex", "contains": "plan_revision"},
+    "agent-progress-plan": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.36",
+                            "path": "src/main.rs", "contains": "progress_plan_json"},
+}
+NEEDS = {PS01: ["server-step-snapshots", "agent-progress-plan"]}
+
+a = c2.options()
+chosen = [(n, areas) for n, areas in JOURNEYS if any(c2.selected(a.select, x) for x in areas)]
+if not chosen:
+    sys.exit(c2.empty(a, "progress-steps"))
+
+t = c2.tuple_doc()
+stack_file = a.stack
+stack = json.load(open(stack_file))
+srv = stack["servers"]["main"]
+versions = {"server": t["parts"]["server"].get("version"),
+            "agent": t["parts"]["agent"].get("version") or t["parts"]["agent"].get("commit")}
+res = c2.Result(a, "progress-steps", versions, {"main": {"version": srv.get("version"),
+                "package_sha256": srv.get("package_sha256"), "source_commit": srv.get("source_commit")}},
+                [c2.row(n, areas) for n, areas in chosen])
+log = os.path.join(a.out, "progress-steps.log")
+
+
+def say(text):
+    with open(log, "a") as f:
+        f.write(text + "\n")
+
+
+def stack_tool(*args):
+    return c2.sh(["python3", os.environ["HARKLIGHT_E2E_STACK_TOOL"], *args[:1], "--root", stack["root"], *args[1:]], log)
+
+
+def identity(name):
+    for person in json.load(open(stack_file))["servers"]["main"]["people"].values():
+        if name in person["identities"]:
+            return person["identities"][name]
+    raise KeyError(f"no identity {name} in stack.json")
+
+
+def run_cli(name, *args):
+    """Runs the Agent CLI under test as an enrolled identity."""
+    ident = identity(name)
+    p = subprocess.run([ident["agent"], *args], env={**os.environ, **ident["env"]}, capture_output=True, text=True,
+                       timeout=60)
+    say(f"{name} $ harklight-agent {' '.join(args)} -> {p.returncode}\n{p.stdout[-3000:]}{p.stderr[-2000:]}")
+    return p
+
+
+def cli(name, *args):
+    """Runs the Agent CLI under test; returns its parsed JSON output, or raises when it does not commit."""
+    p = run_cli(name, *args)
+    if p.returncode != 0:
+        raise RuntimeError(f"harklight-agent {args[0]} exited {p.returncode}: {p.stderr.strip()[-300:]}")
+    return json.loads(p.stdout)
+
+
+class _Connection(http.client.HTTPSConnection):
+    """Connects to the Server's address and checks its certificate against the name it carries."""
+
+    def __init__(self, host, port, sni, ctx):
+        super().__init__(host, port, context=ctx, timeout=30)
+        self.sni = sni
+
+    def connect(self):
+        self.sock = self._context.wrap_socket(socket.create_connection((self.host, self.port), self.timeout),
+                                              server_hostname=self.sni)
+
+
+class Device:
+    """The person's enrolled device, reading /v2 over its mutual-TLS client certificate."""
+
+    def __init__(self, name):
+        server = json.load(open(stack_file))["servers"]["main"]
+        ident = identity(name)
+        directory = ident["env"]["HARKLIGHT_IDENTITY_DIR"]
+        self.ctx = ssl.create_default_context(cafile=server["ca_file"])
+        self.ctx.load_cert_chain(os.path.join(directory, "identity.pem"), os.path.join(directory, "identity.key"))
+        self.host, self.port, self.sni = server["connect"], int(ident["env"]["HARKLIGHT_DEVICE_PORT"]), server["name"]
+
+    def get(self, path):
+        conn = _Connection(self.host, self.port, self.sni, self.ctx)
+        conn.request("GET", path, headers={"Accept": "application/json"})
+        r = conn.getresponse()
+        body = json.loads(r.read() or b"null")
+        conn.close()
+        say(f"device GET {path} -> {r.status} {json.dumps(body)[:3000]}")
+        return r.status, body
+
+
+def ps01(check):
+    device = Device("ps-phone")
+    stamp = lambda s: (s.get("step"), s.get("plan_revision"))
+
+    def segments(item_id, revision=None):
+        path = f"/v2/items/{item_id}" + (f"/revisions/{revision}" if revision else "")
+        status, body = device.get(path)
+        doc = (body or {}).get("revision") if revision else (body or {}).get("item")
+        progress = ((doc or {}).get("message") or {}).get("progress") or {}
+        if status != 200:
+            check(False, f"the person reads {path}: {status}")
+        return progress.get("segments") or [], progress.get("plan") or {}, (doc or {}).get("request_revision")
+
+    def stamps(item_id, revision=None):
+        return [stamp(s) for s in segments(item_id, revision)[0]]
+
+    session, title = str(uuid.uuid4()), "Import the catalogue"
+    p = run_cli("ps-bot", "send", "--session", session, "--sender-id", "app:e2e/progress-steps", "--type", "progress",
+                "--title", title, "--progress", "20", "--progress-stage", "Import",
+                "--progress-plan-json", json.dumps({"steps": ["Import", "Verify", "Ship"], "current_step": "Import"}))
+    check(p.returncode == 0, f"1. the Agent's planned Progress send commits: exit {p.returncode} {p.stderr.strip()[-200:]}")
+    if p.returncode == 0:
+        item = json.loads(p.stdout)["item_id"]
+    else:
+        # Carry on with the rest of the journey on the item the Server saved, so every step is still reported.
+        op = (json.loads(p.stdout or "{}") or {}).get("op_id")
+        if op:
+            run_cli("ps-bot", "abandon", "--op-id", op)
+        _, inbox = device.get("/v2/inbox")
+        found = [i["item_id"] for i in (inbox or {}).get("items", []) if title in ((i.get("message") or {}).get("title"), i.get("title"))]
+        if not found:
+            check(False, "1. the person's inbox has no item for the planned Progress send")
+            return
+        item = found[0]
+
+    def report(percent, stage, plan=None):
+        args = ["progress", "--session", session, "--request", item]
+        if percent is not None:
+            args += ["--percent", str(percent), "--stage", stage]
+        if plan is not None:
+            args += ["--progress-plan-json", json.dumps(plan)]
+        cli("ps-bot", *args)
+
+    first = [("Import", 1)]
+    got = stamps(item)
+    check(got == first, f"1. send with current_step Import: segment stamps {got}; want {first}")
+
+    report(40, "Verify", {"current_step": "Verify"})
+    second = first + [("Verify", 2)]
+    got = stamps(item)
+    check(got == second, f"2. report with current_step Verify: {got}; want {second} (the first stamp kept)")
+
+    report(None, None, {"current_step": "Ship"})
+    segs, plan, rev = segments(item)
+    got = [stamp(s) for s in segs]
+    check(plan.get("current_step") == "Ship" and rev == 3,
+          f"3. the plan-only edit saved revision {rev} with current_step {plan.get('current_step')!r}; want 3 and 'Ship'")
+    check(got == second, f"3. plan-only edit: {got}; want {second} (no segment added, nothing stamped)")
+
+    report(60, "Ship")
+    fourth = second + [("Ship", 4)]
+    got = stamps(item)
+    check(got == fourth, f"4. report with no plan edit after the plan-only edit: {got}; want {fourth} "
+                         "(plan_revision is the report's own revision 4, not the plan edit's 3)")
+
+    report(80, "Ship", {"current_step": None})
+    fifth = fourth + [(None, None)]
+    segs, plan, _ = segments(item)
+    got = [stamp(s) for s in segs]
+    check(got == fifth and not any(k in segs[-1] for k in ("step", "plan_revision")),
+          f"5. report that clears current_step: {got}, newest {json.dumps(segs[-1]) if segs else None}; want {fifth} "
+          "with neither member on the newest segment")
+
+    # History: each revision keeps what it was saved with; nothing is backfilled.
+    for n, want in ((1, first), (2, second), (3, second), (4, fourth)):
+        got = stamps(item, n)
+        check(got == want, f"revision {n} history: {got}; want {want}")
+
+
+def _numbers(version):
+    try:
+        return tuple(int(x) for x in str(version).lstrip("v").split("+")[0].split("."))
+    except ValueError:
+        return None
+
+
+def carries(name):
+    """None when the build under test carries the feature, else why not. A failed lookup counts as carrying it, so
+    the journey runs and shows what it finds rather than being left out."""
+    f = FEATURES[name]
+    part = t["parts"][f["part"]]
+    have, first = _numbers(part.get("version")), _numbers(f["first_release"]) if f["first_release"] else None
+    if have and first and have >= first:
+        return None
+    ref = part.get("tag") or part.get("commit")
+    if not ref:
+        return None
+    url = f"https://api.github.com/repos/clickety-clacks/{f['repository']}/contents/{f['path']}?ref={urllib.parse.quote(ref)}"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "harklight-e2e-progress-steps"}
+    if os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    try:
+        doc = json.load(urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30))
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return f"{f['part']} {ref} predates {name} (no {f['path']})"
+        say(f"could not read {f['path']} at {ref}: {error}; treating {name} as carried")
+        return None
+    except (OSError, ValueError) as error:
+        say(f"could not read {f['path']} at {ref}: {error}; treating {name} as carried")
+        return None
+    text = base64.b64decode(doc.get("content", "")).decode("utf-8", "replace")
+    if f["contains"] not in text:
+        return f"{f['part']} {ref} predates {name} ({f['path']} has no {f['contains']!r})"
+    return None
+
+
+def run_row(row, fn):
+    checks = []
+    started = time.time()
+    try:
+        fn(lambda ok, detail: checks.append({"pass": bool(ok), "detail": detail}))
+    except Exception as error:  # a crash fails this journey
+        checks.append({"pass": False, "detail": f"{type(error).__name__}: {error}"})
+    row["duration_ms"] = int((time.time() - started) * 1000)
+    row["checks"] = checks
+    bad = [c["detail"] for c in checks if not c["pass"]]
+    row["status"] = "fail" if bad else "pass"
+    row["detail"] = bad[0] if bad else ""
+    row["evidence"] = "progress-steps.log"
+
+
+skipped = [(r["name"], why) for r in res.doc["operations"]
+           for why in [next((w for w in (carries(f) for f in NEEDS[r["name"]]) if w), None)] if why]
+if len(skipped) < len(res.doc["operations"]):
+    agent = os.environ["HARKLIGHT_E2E_AGENT"]
+    for kind, name in (("device", "ps-phone"), ("agent", "ps-bot")):
+        if stack_tool("enroll", kind, name, "--agent", agent):
+            for r in res.doc["operations"]:
+                r["detail"] = f"could not enrol the {kind} {name} (see progress-steps.log)"
+            sys.exit(res.finish())
+FUNCS = {PS01: ps01}
+for r in res.doc["operations"]:
+    if r["name"] not in {n for n, _ in skipped}:
+        run_row(r, FUNCS[r["name"]])
+        res.write()
+if skipped:
+    # A journey whose builds predate what it needs is left out, not failed; the note says why.
+    res.doc["operations"] = [r for r in res.doc["operations"] if r["name"] not in {n for n, _ in skipped}]
+    res.doc["note"] = "; ".join(f"{n.split(' ')[0]} not applicable: {why}" for n, why in skipped)
+sys.exit(res.finish())
