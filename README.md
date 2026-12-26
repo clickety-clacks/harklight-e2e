@@ -99,7 +99,9 @@ The same tick watches this harness's `main`. Changes under `suites/<name>/` sele
 `suite:<name>` (including `suite:tightbeam` and `suite:people-relay` for their adapters).
 The shared `suites/c2.py` writer selects its adapter consumers. Shared runner, watcher,
 workflow and JSON contract changes select `suite:progress-steps`, exercising PS-01 through
-the existing stack, leg and report path; Mac build helper changes select `suite:app-lib`.
+the existing stack, leg and report path. Tuple resolution changes also select `suite:tightbeam`
+and `suite:people-relay` to exercise external adapter source selection. Mac build helper
+changes select `suite:app-lib`.
 Documentation and the separate performance workflow select nothing. This selection is
 in [`lib/watch-selection.mjs`](lib/watch-selection.mjs); it never requests a full release matrix.
 

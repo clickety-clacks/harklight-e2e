@@ -56,7 +56,8 @@ change selects only its `suite:<name>` through the existing workflow; Tightbeam 
 adapters select `suite:tightbeam` and `suite:people-relay` respectively. Named suite selections
 reach the C2 entry with `--select all`. `suite:selfhosted-signin` selects the existing standalone
 signup job. Shared orchestration uses the scoped Progress steps journey; the Mac build helper
-uses the app library suite. The shared C2 result writer selects all its adapter consumers.
+uses the app library suite. Tuple resolution changes also select the Tightbeam and people-relay
+adapters whose source revisions it chooses. The shared C2 result writer selects all its adapter consumers.
 
 The workflow's optional `harness_ref` pins the harness checkout, local suites and adapters to
 the compared commit. The tuple records `harness_commit`, the merged report records the
