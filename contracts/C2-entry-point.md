@@ -49,6 +49,24 @@ The exception is the runner's own adapter legs in this repository (`suites/`), w
 checks that start their own Servers: the runner starts no stack for them, and the `--stack` path it
 passes does not exist.
 
+## Harness background selection and revision
+
+The hourly watcher also compares this repository's merged `main` changes. A suite or adapter
+change selects only its `suite:<name>` through the existing workflow; Tightbeam and people-relay
+adapters select `suite:tightbeam` and `suite:people-relay` respectively. Named suite selections
+reach the C2 entry with `--select all`. `suite:selfhosted-signin` selects the existing standalone
+signup job. Shared orchestration uses the scoped Progress steps journey; the Mac build helper
+uses the app library suite. Tuple resolution changes also select the Tightbeam and people-relay
+adapters whose source revisions it chooses. The shared C2 result writer selects all its adapter consumers.
+
+The workflow's optional `harness_ref` pins the harness checkout, local suites and adapters to
+the compared commit. The tuple records `harness_commit`, the merged report records the
+harness as `run.commit` and the workflow definition as `run.workflow_commit`. External suites
+retain their own `suite_commit`; their adapter code comes from the pinned harness checkout.
+The watcher remembers the harness range in the background run name, just as for component
+ranges. It skips while any E2E run is busy and never dispatches from completion events.
+This is background evidence, not a release matrix or a required check.
+
 ## Version cells
 
 A release run (`--select full` in the runner) runs three kinds of cell, as section 5 of the design sets out.

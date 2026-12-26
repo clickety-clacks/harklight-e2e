@@ -12,6 +12,10 @@ on:
         description: "Builds under test, part=build pairs, comma-separated (server=v0.2.47,agent=v0.2.18,web=<commit>). Empty: everything current"
         required: false
         default: ""
+      harness_ref:
+        description: "Harness commit to check out (background runs pin the compared main revision)"
+        required: false
+        default: ""
       select:
         description: "full, prerelease (full without standalone iPhone/iPad), all, or comma-separated areas and suite:<name> entries"
         required: false
@@ -41,6 +45,9 @@ on:
         required: false
         default: ""
 
+env:
+  HARNESS_SHA: ${{ inputs.harness_ref || github.sha }}
+
 permissions:
   contents: read
   actions: read   # to see which Mac Server builds are already cached
@@ -62,6 +69,8 @@ jobs:
       agent_platforms: ${{ steps.tuple.outputs.agent_platforms }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -117,7 +126,7 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             const file = "tuple/tuple.json", t = JSON.parse(fs.readFileSync(file));
-            const selected = ["full", "prerelease", "all"].includes(process.env.SELECT) || process.env.SELECT.split(",").some(a => ["enroll", "install"].includes(a));
+            const selected = ["full", "prerelease", "all"].includes(process.env.SELECT) || process.env.SELECT.split(",").some(a => ["enroll", "install", "suite:selfhosted-signin"].includes(a));
             if (selected) t.legs.push({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", exercises: ["server", "web"], cell: "A"});
             fs.writeFileSync(file, JSON.stringify(t, null, 2));'
           cat tuple/tuple.json
@@ -134,6 +143,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
         if: inputs.server_archive != ''
       - uses: actions/download-artifact@v4
         if: inputs.server_archive != ''
@@ -177,10 +188,12 @@ jobs:
   # Signup/sign-in runs first, before the client suites, for every release run.
   selfhosted-signin:
     needs: [resolve, linux-server]
-    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && (inputs.select == 'full' || inputs.select == 'prerelease' || inputs.select == 'all' || contains(inputs.select, 'enroll') || contains(inputs.select, 'install')) }}
+    if: ${{ !inputs.archive_access_only && !cancelled() && needs.resolve.result == 'success' && (inputs.select == 'full' || inputs.select == 'prerelease' || inputs.select == 'all' || contains(inputs.select, 'enroll') || contains(inputs.select, 'install') || contains(inputs.select, 'suite:selfhosted-signin')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -225,7 +238,7 @@ jobs:
             const result = exists ? JSON.parse(fs.readFileSync(`${dir}/result.json`)) : null;
             const journey = result?.operations?.find(row => row.status === "fail") ?? result?.operations?.[0];
             const status = journey?.status === "not_run" ? "not_run" : result?.passed ? "passed" : "failed";
-            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.GITHUB_SHA, status, detail: journey?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null, note: result?.note}));'
+            fs.writeFileSync(`${dir}/leg.json`, JSON.stringify({leg: "selfhosted-signin", suite: "selfhosted-signin", repository: "harklight-e2e", runs_on: "ubuntu-24.04", suite_commit: process.env.HARNESS_SHA, status, detail: journey?.detail ?? "signup job did not produce a journey result", result: exists ? "result.json" : null, note: result?.note}));'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -274,6 +287,8 @@ jobs:
     runs-on: ${{ matrix.runs_on }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -330,6 +345,8 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
       - uses: actions/checkout@v4
         with:
           repository: clickety-clacks/harklight-server
@@ -367,6 +384,8 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -449,6 +468,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS_SHA }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
