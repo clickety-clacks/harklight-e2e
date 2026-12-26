@@ -95,6 +95,24 @@ no map covers runs that repository's own suite whole (the Agent's for the Server
 path it was; documentation-only changes start nothing. A tick that finds another e2e run queued or in progress starts nothing, and the next tick picks the
 merges up. No other repository's checks wait on it. An Agent given as a commit is built by the run itself.
 
+The same tick watches this harness's `main`. Changes under `suites/<name>/` select
+`suite:<name>` (including `suite:tightbeam` and `suite:people-relay` for their adapters).
+The shared `suites/c2.py` writer selects its adapter consumers. Shared runner, watcher,
+workflow and JSON contract changes select `suite:progress-steps`, exercising PS-01 through
+the existing stack, leg and report path; Mac build helper changes select `suite:app-lib`.
+Documentation and the separate performance workflow select nothing. This selection is
+in [`lib/watch-selection.mjs`](lib/watch-selection.mjs); it never requests a full release matrix.
+
+Background dispatches pin `harness_ref` to the compared harness commit. Every harness
+checkout and local suite uses that commit, recorded as `harness_commit` in the tuple and
+as the report run's `commit`; `workflow_commit` identifies the workflow definition separately.
+The `watch harklight-e2e@<base>..<head>` run-name range is the harness cursor, alongside
+the existing component cursors. The first tick without a cursor compares only the latest
+commit with its first parent. A completed background attempt consumes its named range,
+including failed attempts; busy ticks consume nothing. Docs-only ranges produce no run
+and are compared again with the next executable change. No run completion triggers another
+run: only new source changes at a later hourly tick do.
+
 **A full run with Hosted.** Hosted's leg runs from its private repository, so an agent with its own GitHub
 access starts both runs and merges them; the public workflows hold no token:
 

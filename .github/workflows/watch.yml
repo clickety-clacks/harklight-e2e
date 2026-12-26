@@ -1,4 +1,4 @@
-# Background runs: after merges to the main branch of the Server, Agent, Web or app, one targeted e2e run of
+# Background runs: after merges to the main branch of the Server, Agent, Web, app or this harness, one targeted e2e run of
 # those commits, over the areas their changed paths map to (each repository's e2e/areas.toml). A tick that finds
 # another e2e run queued or in progress starts nothing; the next tick picks the merges up. Never a required check:
 # no other repository's CI waits on it.
