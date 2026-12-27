@@ -113,6 +113,31 @@ def agent_binary(tag, folder):
     return (found[0], None) if found else (None, f"no harklight-agent binary in the Agent {tag} package")
 
 
+def stack_fixture():
+    """The Server's shared e2e stack fixture (fixtures/e2e-stack/stack): from the Server package under test when it
+    carries one, otherwise from the Server's main branch, as the runner does for a leg that starts a stack. Returns
+    its path, or None with the reason in the log."""
+    package = os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"]
+    dest = os.path.join(work, "fixture", "stack")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.isdir(package):
+        found = os.path.join(package, "fixtures", "e2e-stack", "stack")
+        if os.path.isfile(found):
+            shutil.copy(found, dest)
+    elif os.path.isfile(package):
+        members = subprocess.run(["tar", "-tzf", package], capture_output=True, text=True).stdout.split()
+        member = next((m for m in members if re.search(r"(^|/)fixtures/e2e-stack/stack$", m)), None)
+        if member and c2.sh(["tar", "-xzf", package, "-C", os.path.dirname(dest), member], log) == 0:
+            shutil.move(os.path.join(os.path.dirname(dest), member), dest)
+    if not os.path.isfile(dest):
+        c2.sh(["curl", "-fsSL", "-o", dest,
+               "https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack"], log)
+    if not os.path.isfile(dest):
+        return None
+    os.chmod(dest, 0o755)
+    return dest
+
+
 # The Agent support window, oldest first: the previous release, then the current one.
 agent_window = [r.get("tag") for r in json.loads(subprocess.run(
     ["node", f"{os.environ['HARKLIGHT_E2E_LIB']}/window.mjs", "agent"], capture_output=True, text=True).stdout or "[]")]
@@ -208,6 +233,14 @@ if t.get("kind") == "full":
                 res.set_rows(rows)
                 continue
             extra += ["--baseline-agent-binary", baseline]
+        # decision-relay brings the Server up through the shared stack fixture.
+        if scenario == "decision-relay":
+            fixture = stack_fixture()
+            if not fixture:
+                rows[-1] = c2.row(name, ["tightbeam"], status="fail", detail="could not get the Server's stack fixture")
+                res.set_rows(rows)
+                continue
+            extra += ["--stack-fixture", fixture]
         long_code, result = harness(extra, scenario)
         if result is None:
             row = c2.row(name, ["tightbeam"], status="fail", evidence=f"{scenario}/logs/",
