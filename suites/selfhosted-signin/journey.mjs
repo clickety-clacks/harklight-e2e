@@ -350,6 +350,9 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     const choices = { schema: 'attention-client.actions/1', actions: [
       { id: 'proceed', label: 'Proceed', kind: 'value', value: { pick: 'proceed' } },
       { id: 'reply', label: 'Reply', kind: 'text' }] };
+    // An FYI carries only the Seen acknowledgment.
+    const fyi = { message_type: 'fyi', answer_ui: { schema: 'attention-client.actions/1',
+      actions: [{ id: 'seen', label: 'Seen', kind: 'value', value: { acknowledgment: 'seen' } }] } };
     const send = async (title, message = {}, recipients) => {
       const sent = await agent.request('POST', '/v2/agent/messages',
         { sender: 'app:e2e/keyed-writes', ...(recipients && { recipients }), message: { title, created_at: Date.now(), ...message } },
@@ -366,11 +369,11 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     };
 
     const title = name => `${name} ${run}`;
-    await send(title('Keyed acknowledge'), { message_type: 'fyi' });
+    await send(title('Keyed acknowledge'), fyi);
     await send(title('Keyed reply'), { message_type: 'request', answer_ui: choices });
     await send(title('Keyed answer'), { message_type: 'request', answer_ui: choices });
     const burstTitles = Array.from({ length: 6 }, (_, n) => title(`Keyed burst ${n + 1}`));
-    for (const burst of burstTitles) await send(burst, { message_type: 'fyi' });
+    for (const burst of burstTitles) await send(burst, fyi);
 
     const acknowledged = await inboxItem(title('Keyed acknowledge'));
     await keyed('acknowledge', 'POST', `/v2/items/${acknowledged.item_id}/acknowledge`, {});
