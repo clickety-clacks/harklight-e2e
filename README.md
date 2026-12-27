@@ -235,6 +235,18 @@ must stop their browser, passkey, a signed-in app and a connected agent at once,
 lets them back in, locks them out again and deletes their account. A Server that
 cannot do all of that is reported as inapplicable.
 
+SH-07 then restarts the Server with people, shared messages and groups switched
+on, puts the owner and the second person in its organization, signs an app in for
+the owner and connects an agent that sends it messages. With sign-in on, each of
+the app's keyed writes (acknowledge, reply, answer, the alerts setting, a shared
+chat reply and answer, and creating, renaming, inviting to and muting a group) must
+answer 200. The same request again with the same Idempotency-Key must return the
+same result marked `Idempotent-Replayed`, and another body under a used key
+must be refused with 409. After another restart the app sends fifteen keyed writes at
+once, as reconnecting devices do. Every one must succeed and replay. The row reports the
+Server's peak resident memory but does not judge it. A Server without shared
+messages and groups runs the rest and says so.
+
 To run just the journey against a local package:
 
 ```sh

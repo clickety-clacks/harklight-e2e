@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import https from 'node:https';
 import net from 'node:net';
 import assert from 'node:assert/strict';
@@ -24,8 +24,8 @@ const activityRow = { name: 'SH-02 The Activity record shows a failed and a succ
 const people = { name: 'SH-03 Invite a person, choose administrators, lock a person out and delete their account without a restart', areas: ['enroll'], status: 'not_run', detail: 'SH-01 did not pass.', duration_ms: null, evidence: null, stands_in: [] };
 let log = '';
 
-let owner;
-// SH-04 and SH-05.
+let owner, secondPersonId;
+// SH-04 to SH-07.
 const setupRows = [];
 
 const extract = (file, name) => {
@@ -201,6 +201,7 @@ async function runJourney() {
     const env = { ...process.env, HOME: root };
     const person = execFileSync(harklight, ['operator', 'bootstrap', '--store', join(state, 'relay.sqlite3'), '--owner-cert', cert],
       { env: { ...env, ATTENTION_SERVER_ENABLE: '0' }, encoding: 'utf8' }).trim().split('\n').at(-1);
+    secondPersonId = person;
     start();
     const deadline = Date.now() + 60000;
     let output;
@@ -242,6 +243,7 @@ async function runJourney() {
     }
     people.duration_ms = Date.now() - began;
   }
+  if (people.status === 'pass') await keyedWritesJourney(origin, page, ports, start, pkg, ready);
   const olderThanIdleExpiry = version && releaseTag === `v${version[1]}` &&
     (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 75));
   if (olderThanIdleExpiry) {
@@ -256,9 +258,9 @@ async function runJourney() {
   await upgradeJourney(pkg);
 }
 
-async function scenario(name, run) {
+async function scenario(name, run, areas = ['enroll', 'install']) {
   const began = Date.now();
-  const entry = { name, areas: ['enroll', 'install'], status: 'fail', detail: '', duration_ms: null, evidence: null, stands_in: [] };
+  const entry = { name, areas, status: 'fail', detail: '', duration_ms: null, evidence: null, stands_in: [] };
   setupRows.push(entry);
   try {
     entry.detail = await run();
@@ -269,6 +271,176 @@ async function scenario(name, run) {
     await stopServer();
     entry.duration_ms = Date.now() - began;
   }
+}
+
+// The largest resident memory any process of the running Server reached, in MiB.
+// Reported, never judged.
+function serverPeakMiB() {
+  let peak = 0;
+  for (const line of execFileSync('ps', ['-eo', 'pid=,pgid='], { encoding: 'utf8' }).trim().split('\n')) {
+    const [pid, group] = line.trim().split(/\s+/).map(Number);
+    if (group !== server.pid) continue;
+    try { peak = Math.max(peak, Number(/VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1] ?? 0)); }
+    catch { /* the process has ended */ }
+  }
+  return Math.round(peak / 1024);
+}
+
+// With sign-in on, a signed-in app's writes that carry an Idempotency-Key keep
+// a receipt in the same commit, and so do shared chat and group writes. Each is
+// sent once and again with the same key: the second answer must be the first
+// one, marked replayed. Then, after a restart, the app sends a burst of keyed
+// writes at once, as reconnecting devices do.
+async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
+  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, and a burst of keyed writes right after a restart all succeed', async () => {
+    const run = randomBytes(4).toString('hex');
+    const flags = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' };
+    assert.ok(owner && secondPersonId, 'the journey has no owner or second person');
+
+    // Shared messages go between people of one organization.
+    await stopServer();
+    const affiliations = [];
+    for (const person of [owner, secondPersonId]) {
+      try {
+        execFileSync(join(pkg, 'bin/harklight'), ['operator', 'organization-add', '--store', join(state, 'relay.sqlite3'), '--person', person],
+          { env: { ...process.env, HOME: root, ATTENTION_SERVER_ENABLE: '0' }, stdio: 'pipe' });
+      } catch (error) { affiliations.push(String(error.stderr ?? error.message).trim()); }
+    }
+    start(flags);
+    await ready();
+
+    const bearer = await signInApp(origin, page);
+    const agent = await connectAgent(origin, page, ports, 'keyed-agent');
+    const app = await browser.newContext({ ignoreHTTPSErrors: true });
+    let features = null;
+    const call = async (method, path, data, headers = {}) => {
+      const response = await app.request.fetch(origin + path, { method, data, headers: {
+        authorization: `Bearer ${bearer}`, 'harklight-api-version': '2026-12-12',
+        ...(features && { 'harklight-features': features }), ...headers } });
+      const text = await response.text();
+      return { status: response.status(), body: text ? JSON.parse(text) : null, headers: response.headers() };
+    };
+    const me = await call('GET', '/v2/me');
+    assert.equal(me.status, 200, JSON.stringify(me.body));
+    const shared = me.body.features?.shared_messages === true && me.body.features?.groups === true;
+    if (shared) {
+      features = 'groups,shared_messages';
+      assert.ok((me.body.principal?.organization_ids ?? []).length > 0,
+        `the owner belongs to no organization: ${JSON.stringify(me.body.principal)} ${affiliations.join(' ')}`);
+    }
+
+    // Sent once, then again with the same key: the same status and body, marked replayed.
+    const keyed = async (label, method, path, data, headers = {}) => {
+      const key = randomUUID();
+      const first = await call(method, path, data, { 'idempotency-key': key, ...headers });
+      assert.equal(first.status, 200, `${label}: ${first.status} ${JSON.stringify(first.body)}`);
+      assert.notEqual(first.headers['idempotent-replayed'], 'true', `${label}: the first write was marked replayed`);
+      const again = await call(method, path, data, { 'idempotency-key': key, ...headers });
+      assert.equal(again.status, 200, `${label} again: ${again.status} ${JSON.stringify(again.body)}`);
+      assert.equal(again.headers['idempotent-replayed'], 'true', `${label} again: not marked replayed`);
+      assert.deepEqual(again.body, first.body, `${label} again: a different result`);
+      return { key, body: first.body };
+    };
+    const conflicts = async (label, method, path, key, data) => {
+      const answer = await call(method, path, data, { 'idempotency-key': key });
+      assert.equal(answer.status, 409, `${label} with another body: ${answer.status} ${JSON.stringify(answer.body)}`);
+      assert.equal(answer.body.error, 'idempotency_conflict');
+    };
+
+    const choices = { schema: 'attention-client.actions/1', actions: [
+      { id: 'proceed', label: 'Proceed', kind: 'value', value: { pick: 'proceed' } },
+      { id: 'reply', label: 'Reply', kind: 'text' }] };
+    const send = async (title, message = {}, recipients) => {
+      const sent = await agent.request('POST', '/v2/agent/messages',
+        { sender: 'app:e2e/keyed-writes', ...(recipients && { recipients }), message: { title, created_at: Date.now(), ...message } },
+        recipients ? { 'harklight-features': 'groups,shared_messages' } : {});
+      assert.equal(sent.status, 200, `send "${title}": ${sent.status} ${JSON.stringify(sent.body)}`);
+      return sent.body;
+    };
+    const inboxItem = async title => {
+      const inbox = await call('GET', '/v2/inbox?limit=200');
+      assert.equal(inbox.status, 200, JSON.stringify(inbox.body));
+      const item = inbox.body.items.find(entry => entry.message?.title === title);
+      assert.ok(item, `"${title}" is not in the app's inbox`);
+      return item;
+    };
+
+    const title = name => `${name} ${run}`;
+    await send(title('Keyed acknowledge'), { message_type: 'fyi' });
+    await send(title('Keyed reply'), { message_type: 'request', answer_ui: choices });
+    await send(title('Keyed answer'), { message_type: 'request', answer_ui: choices });
+    const burstTitles = Array.from({ length: 6 }, (_, n) => title(`Keyed burst ${n + 1}`));
+    for (const burst of burstTitles) await send(burst, { message_type: 'fyi' });
+
+    const acknowledged = await inboxItem(title('Keyed acknowledge'));
+    await keyed('acknowledge', 'POST', `/v2/items/${acknowledged.item_id}/acknowledge`, {});
+    assert.equal((await inboxItem(title('Keyed acknowledge'))).acknowledged, true, 'the item is not acknowledged');
+
+    const replied = await inboxItem(title('Keyed reply'));
+    const reply = await keyed('reply', 'POST', `/v2/items/${replied.item_id}/replies`, { text: `First reply ${run}` });
+    await conflicts('reply', 'POST', `/v2/items/${replied.item_id}/replies`, reply.key, { text: `Another reply ${run}` });
+
+    const answered = await inboxItem(title('Keyed answer'));
+    const answer = await keyed('answer', 'POST', `/v2/items/${answered.item_id}/answer`,
+      { request_revision: answered.request_revision, choice: 'proceed' });
+    assert.equal(answer.body.item?.terminal?.state, 'answered', JSON.stringify(answer.body.item?.terminal));
+
+    const settings = await call('GET', '/v2/settings');
+    assert.equal(settings.status, 200, JSON.stringify(settings.body));
+    const alerts = settings.body.settings.alerts === 'all' ? 'important' : 'all';
+    await keyed('settings', 'PUT', '/v2/settings/alerts', { alerts }, { 'if-match': settings.headers.etag });
+    assert.equal((await call('GET', '/v2/settings')).body.settings.alerts, alerts, 'the alerts setting did not change');
+
+    const covered = ['acknowledge', 'reply', 'answer', 'alerts setting'];
+    let sharedItem = null;
+    if (shared) {
+      await send(title('Keyed shared request'), { message_type: 'request', answer_ui: choices },
+        { kind: 'people', people: [owner, secondPersonId] });
+      sharedItem = await inboxItem(title('Keyed shared request'));
+      const chat = await keyed('shared chat reply', 'POST', `/v2/items/${sharedItem.item_id}/replies`, { text: `Shared reply ${run}` });
+      await conflicts('shared chat reply', 'POST', `/v2/items/${sharedItem.item_id}/replies`, chat.key, { text: `Other shared reply ${run}` });
+      await keyed('shared answer', 'POST', `/v2/items/${sharedItem.item_id}/answer`,
+        { request_revision: sharedItem.request_revision, choice: 'proceed' });
+
+      const created = await keyed('group create', 'POST', '/v2/groups', { name: `Keyed group ${run}` });
+      const group = created.body.group.id;
+      await conflicts('group create', 'POST', '/v2/groups', created.key, { name: `Other group ${run}` });
+      await keyed('group rename', 'PATCH', `/v2/groups/${group}`, { name: `Keyed group ${run} renamed` });
+      await keyed('group invitation', 'POST', `/v2/groups/${group}/invitations`, { person_id: secondPersonId });
+      await keyed('group mute', 'PUT', `/v2/groups/${group}/mute`, { muted: true });
+      const groups = await call('GET', '/v2/groups');
+      const listed = groups.body.groups.find(entry => entry.id === group);
+      assert.equal(listed?.name, `Keyed group ${run} renamed`, JSON.stringify(groups.body));
+      assert.equal(listed.muted, true);
+      covered.push('shared chat reply', 'shared answer', 'group create, rename, invitation and mute');
+    }
+
+    // Devices reconnect after a restart and write at once.
+    await stopServer();
+    start(flags);
+    await ready();
+    const writes = [
+      ...(await Promise.all(burstTitles.map(inboxItem))).map(item => ['POST', `/v2/items/${item.item_id}/acknowledge`, {}]),
+      ...Array.from({ length: 6 }, (_, n) => ['POST', `/v2/items/${replied.item_id}/replies`, { text: `Burst reply ${n + 1} ${run}` }]),
+      ...(sharedItem ? Array.from({ length: 3 }, (_, n) => ['POST', `/v2/items/${sharedItem.item_id}/replies`, { text: `Burst shared reply ${n + 1} ${run}` }]) : []),
+    ].map(write => [...write, randomUUID()]);
+    const firsts = await Promise.all(writes.map(([method, path, data, key]) => call(method, path, data, { 'idempotency-key': key })));
+    firsts.forEach((answer, n) => assert.equal(answer.status, 200, `burst write ${n + 1}: ${answer.status} ${JSON.stringify(answer.body)}`));
+    const agains = await Promise.all(writes.map(([method, path, data, key]) => call(method, path, data, { 'idempotency-key': key })));
+    agains.forEach((answer, n) => {
+      assert.equal(answer.headers['idempotent-replayed'], 'true', `burst write ${n + 1} again: not marked replayed`);
+      assert.deepEqual(answer.body, firsts[n].body, `burst write ${n + 1} again: a different result`);
+    });
+    for (const burst of burstTitles) assert.equal((await inboxItem(burst)).acknowledged, true, `"${burst}" is not acknowledged`);
+    assert.equal(server.exitCode, null, 'the Server stopped during the burst');
+    const peak = serverPeakMiB();
+    await app.close();
+
+    return `Each of ${covered.join(', ')} answered 200, and the same request again returned the same result marked replayed` +
+      `; another body under a used key was refused with 409. After a restart, ${writes.length} keyed writes sent at once all succeeded and replayed` +
+      `. Server peak resident memory: ${peak} MiB.` +
+      (shared ? '' : ' Shared chat and groups left out: this Server does not offer them.');
+  }, ['enroll', 'send', 'answer', 'chat', 'shared-groups']);
 }
 
 async function idleExpiryJourney(page, origin, start) {
@@ -455,8 +627,8 @@ async function signInApp(origin, page) {
 
 // Connects an agent the way the agent program does: it sends its certificate and
 // the person approves the code. Returns a read of the agent's own inbox.
-async function connectAgent(origin, page, [devicePort, enrollPort]) {
-  const key = join(root, 'agent.key'), cert = join(root, 'agent.pem');
+async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agent') {
+  const key = join(root, `${name}.key`), cert = join(root, `${name}.pem`);
   execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
     '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=agent'], { stdio: 'pipe' });
   const call = (options, body) => new Promise((done, fail) => {
@@ -476,7 +648,16 @@ async function connectAgent(origin, page, [devicePort, enrollPort]) {
   await page.goto(`${origin}/devices/waiting/${JSON.parse(enrolled.text).approval_code}`);
   await page.getByRole('button', { name: 'Approve this connection', exact: true }).click();
   await page.getByRole('button', { name: 'Approve this connection', exact: true }).waitFor({ state: 'detached' });
-  return async () => (await call({ port: devicePort, path: '/v2/inbox', key: readFileSync(key), cert: readFileSync(cert) })).status;
+  const status = async () => (await call({ port: devicePort, path: '/v2/inbox', key: readFileSync(key), cert: readFileSync(cert) })).status;
+  // The agent's own HTTP client: every POST carries a fresh Idempotency-Key.
+  status.request = async (method, path, data, headers = {}) => {
+    const body = data === undefined ? '' : JSON.stringify(data);
+    const answer = await call({ port: devicePort, path, method, key: readFileSync(key), cert: readFileSync(cert),
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+        ...(method === 'POST' && { 'idempotency-key': randomUUID() }), ...headers } }, body);
+    return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null };
+  };
+  return status;
 }
 
 async function peopleJourney(origin, admin, ports) {
