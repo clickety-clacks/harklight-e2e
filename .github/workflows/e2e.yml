@@ -382,9 +382,9 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         run: lib/build-server-macos.sh server-src server-package
 
-  # The Mac legs of the run in two Mac jobs at most (the rest together, then the iPad leg alone, each after the
-  # one before it), so a run takes one of the organisation's few concurrent macOS runners at a time and each
-  # job has GitHub's six hours to itself. A failing leg reports and the next one runs.
+  # The Mac legs of the run in two Mac jobs at most (the rest together, the iPad leg alone, each leg after the
+  # one before it in its job), so a run holds one of the organisation's few concurrent macOS runners at a time
+  # (GitHub picks which group goes first) and each job has GitHub's six hours to itself. A failing leg reports and the next one runs.
   mac:
     strategy:
       fail-fast: false
