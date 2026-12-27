@@ -100,7 +100,7 @@ jobs:
           # The iPad leg runs in its own Mac job: a job ends at GitHub's six hours, and the iPhone and iPad legs
           # together can take longer than that. The other Mac legs share the second job.
           echo "mac_groups=$(node -e 'const l = JSON.parse(process.argv[1]);
-            const g = [{ name: "ipad", legs: l.filter(x => x.leg === "ios-ipad") }, { name: "other", legs: l.filter(x => x.leg !== "ios-ipad") }];
+            const g = [{ name: "other", legs: l.filter(x => x.leg !== "ios-ipad") }, { name: "ipad", legs: l.filter(x => x.leg === "ios-ipad") }];
             process.stdout.write(JSON.stringify(g.filter(x => x.legs.length)))' "$(pick mac)")" >> "$GITHUB_OUTPUT"
           # Every Server commit a Mac leg starts or upgrades to: the Server under test, a cell's previous Server.
           echo "mac_server_commits=$(node -e 'const t = require("./tuple/tuple.json");
@@ -382,12 +382,14 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         run: lib/build-server-macos.sh server-src server-package
 
-  # The Mac legs of the run in two Mac jobs at most (the iPad leg alone, the rest together, each leg after the
-  # one before it), so a run takes two of the organisation's few concurrent macOS runners instead of one per
-  # leg. A failing leg reports and the next one runs.
+  # The Mac legs of the run in two Mac jobs at most (the rest together, then the iPad leg alone, each after the
+  # one before it), so a run takes one of the organisation's few concurrent macOS runners at a time and each
+  # job has GitHub's six hours to itself. A failing leg reports and the next one runs.
   mac:
     strategy:
       fail-fast: false
+      # One Mac job at a time: the iPad job waiting on a second runner was dropped by GitHub after its queue wait.
+      max-parallel: 1
       matrix:
         group: ${{ fromJSON(needs.resolve.outputs.mac_groups) }}
     needs: [resolve, mac-server, agent-build, selfhosted-signin]
