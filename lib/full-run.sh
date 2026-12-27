@@ -212,7 +212,10 @@ merge() {
   local work; work=$(mktemp -d)
   gh run download "$public_run" -R "$E2E" -n tuple -D "$work/tuple"
   gh run download "$public_run" -R "$E2E" -p 'leg-*' -D "$work/legs" || true
-  gh run download "$public_run" -R "$E2E" -n mac-legs -D "$work/legs" 2>/dev/null || true
+  # The Mac legs arrive in one artifact per Mac job (runs before the iPad leg had its own job left one, mac-legs).
+  mkdir -p "$work/mac" "$work/legs"
+  gh run download "$public_run" -R "$E2E" -p 'mac-legs*' -D "$work/mac" 2>/dev/null || true
+  while IFS= read -r f; do cp -R "$(dirname "$f")" "$work/legs/"; done < <(find "$work/mac" -maxdepth 3 -name leg.json 2>/dev/null)
   local hosted_status=skipped
   if [[ $hosted_run != - ]]; then
     hosted_status=$(gh run view "$hosted_run" -R "$HOSTED" --json conclusion --jq .conclusion)
