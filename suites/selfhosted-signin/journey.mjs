@@ -481,10 +481,10 @@ async function chatRankingJourney(origin, page, ports, start, ready) {
     const agents = { a: await connectAgent(origin, page, ports, 'rank-agent-a'), b: await connectAgent(origin, page, ports, 'rank-agent-b') };
     const app = await browser.newContext({ ignoreHTTPSErrors: true });
     let features = null;
-    const call = async (method, path, data) => {
+    const call = async (method, path, data, headers = {}) => {
       const response = await app.request.fetch(origin + path, { method, data, headers: {
         authorization: `Bearer ${bearer}`, 'harklight-api-version': '2026-12-12', accept: 'application/json',
-        ...(features && { 'harklight-features': features }), ...(method !== 'GET' && { 'idempotency-key': randomUUID() }) } });
+        ...(features && { 'harklight-features': features }), ...(method !== 'GET' && { 'idempotency-key': randomUUID() }), ...headers } });
       const text = await response.text();
       assert.equal(response.status(), 200, `${method} ${path}: ${response.status()} ${text}`);
       return text ? JSON.parse(text) : null;
@@ -546,7 +546,10 @@ async function chatRankingJourney(origin, page, ports, start, ready) {
       await call('PUT', `/v2/items/${(await item(label)).item_id}/read-position`, { entry_id: replies[n - 1].entry_id });
       assert.equal((await item(label)).chat.read_position, replies[n - 1].entry_id, `${label}: read position`);
     };
-    const startRev = (await inbox()).page.rev;
+    // A client with shared messages resumes the feed with the snapshot's continuation token.
+    const { page: baseline } = await inbox();
+    const startRev = baseline.rev;
+    const continuation = baseline.continuation ? { 'harklight-continuation': baseline.continuation } : {};
 
     await send('a', 'X'); await send('b', 'Y'); await send('a', 'W');
     for (const n of [1, 2, 3]) await agentReply('X', n);
@@ -595,7 +598,7 @@ async function chatRankingJourney(origin, page, ports, start, ready) {
     // The change feed brings a client that synced before this journey to the same chat state.
     const latest = {};
     for (let after = startRev, more = true; more;) {
-      const batch = await call('GET', `/v2/changes?after=${after}`);
+      const batch = await call('GET', `/v2/changes?after=${after}`, undefined, continuation);
       for (const change of batch.changes) if (change.kind === 'item' && change.data?.message?.title?.endsWith(run)) latest[change.data.message.title] = change.data;
       more = batch.more; after = batch.rev;
     }
