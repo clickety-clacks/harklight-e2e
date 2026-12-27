@@ -115,6 +115,12 @@ including failed attempts; busy ticks consume nothing. Docs-only ranges produce 
 and are compared again with the next executable change. No run completion triggers another
 run: only new source changes at a later hourly tick do.
 
+Background run names put `e2e watch <repo>@<base>..<head> ...` first, with all five
+repositories' ranges before any unmapped-path note, selection or candidates. The ranges
+therefore survive GitHub's 512-character title truncation; the cursor stays entirely in
+run names. Manual runs keep `e2e <select> <candidate> <change>`. Older background names
+remain readable, though ranges already truncated from them cannot be recovered.
+
 **A full run with Hosted.** Hosted's leg runs from its private repository, so an agent with its own GitHub
 access starts both runs and merges them; the public workflows hold no token:
 

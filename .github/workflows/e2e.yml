@@ -3,7 +3,8 @@
 # Each leg runs on its own runner with its own stack. A failing leg reports and the others carry on;
 # the report job merges every leg into e2e-report.json and a summary.
 name: e2e
-run-name: "e2e ${{ inputs.select }} ${{ inputs.candidate }} ${{ inputs.change }}"
+# Keep background cursors ahead of fields GitHub may truncate in the 512-character title.
+run-name: "${{ startsWith(inputs.change, 'watch ') && format('e2e {0} {1} {2}', inputs.change, inputs.select, inputs.candidate) || format('e2e {0} {1} {2}', inputs.select, inputs.candidate, inputs.change) }}"
 
 on:
   workflow_dispatch:
