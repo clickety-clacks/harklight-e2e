@@ -353,9 +353,11 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     // An FYI carries only the Seen acknowledgment.
     const fyi = { message_type: 'fyi', answer_ui: { schema: 'attention-client.actions/1',
       actions: [{ id: 'seen', label: 'Seen', kind: 'value', value: { acknowledgment: 'seen' } }] } };
+    // A person can reply only on a message sent in an agent session.
+    const session = randomUUID();
     const send = async (title, message = {}, recipients) => {
       const sent = await agent.request('POST', '/v2/agent/messages',
-        { sender: 'app:e2e/keyed-writes', ...(recipients && { recipients }), message: { title, created_at: Date.now(), ...message } },
+        { sender: 'app:e2e/keyed-writes', ...(recipients ? { recipients } : { session }), message: { title, created_at: Date.now(), ...message } },
         recipients ? { 'harklight-features': 'groups,shared_messages' } : {});
       assert.equal(sent.status, 200, `send "${title}": ${sent.status} ${JSON.stringify(sent.body)}`);
       return sent.body;
