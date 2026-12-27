@@ -243,7 +243,9 @@ chat reply and answer, and creating, renaming, inviting to and muting a group) m
 answer 200. The same request again with the same Idempotency-Key must return the
 same result marked `Idempotent-Replayed`, and another body under a used key
 must be refused with 409. After another restart the app sends fifteen keyed writes at
-once, as reconnecting devices do. Every one must succeed and replay. The row reports the
+once, as reconnecting devices do, while 30 agents and 30 apps each open a new
+connection. Every write must succeed and replay, and every connection must be
+answered; the row reports the slowest connection. The row reports the
 Server's peak resident memory but does not judge it. A Server without shared
 messages and groups runs the rest and says so.
 

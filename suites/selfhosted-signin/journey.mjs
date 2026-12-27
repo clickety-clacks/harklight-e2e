@@ -292,7 +292,7 @@ function serverPeakMiB() {
 // one, marked replayed. Then, after a restart, the app sends a burst of keyed
 // writes at once, as reconnecting devices do.
 async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
-  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, and a burst of keyed writes right after a restart all succeed', async () => {
+  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, and a burst of keyed writes and new connections right after a restart all succeed', async () => {
     const run = randomBytes(4).toString('hex');
     const flags = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' };
     assert.ok(owner && secondPersonId, 'the journey has no owner or second person');
@@ -429,7 +429,22 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
       ...Array.from({ length: 6 }, (_, n) => ['POST', `/v2/items/${replied.item_id}/replies`, { text: `Burst reply ${n + 1} ${run}` }]),
       ...(sharedItem ? Array.from({ length: 3 }, (_, n) => ['POST', `/v2/items/${sharedItem.item_id}/replies`, { text: `Burst shared reply ${n + 1} ${run}` }]) : []),
     ].map(write => [...write, randomUUID()]);
+    // Alongside them, agents and apps open new connections at once, each its own TLS handshake.
+    const web = new URL(origin);
+    const fresh = () => new Promise((done, fail) => {
+      const request = https.request({ host: web.hostname, port: web.port, path: '/v2/inbox', agent: false, rejectUnauthorized: false,
+        headers: { authorization: `Bearer ${bearer}` } }, response => { response.resume(); response.on('end', () => done(response.statusCode)); });
+      request.on('error', fail);
+      request.end();
+    });
+    const timed = async open => { const began = Date.now(); const status = await open(); return { status, ms: Date.now() - began }; };
+    const connecting = Promise.all([
+      ...Array.from({ length: 30 }, () => timed(async () => (await agent.request('GET', '/v2/inbox')).status)),
+      ...Array.from({ length: 30 }, () => timed(fresh))]);
     const firsts = await Promise.all(writes.map(([method, path, data, key]) => call(method, path, data, { 'idempotency-key': key })));
+    const connections = await connecting;
+    connections.forEach(({ status }, n) => assert.equal(status, 200, `${n < 30 ? 'agent' : 'app'} connection ${n % 30 + 1}: ${status}`));
+    const slowest = Math.max(...connections.map(({ ms }) => ms));
     firsts.forEach((answer, n) => assert.equal(answer.status, 200, `burst write ${n + 1}: ${answer.status} ${JSON.stringify(answer.body)}`));
     const agains = await Promise.all(writes.map(([method, path, data, key]) => call(method, path, data, { 'idempotency-key': key })));
     agains.forEach((answer, n) => {
@@ -443,6 +458,7 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
 
     return `Each of ${covered.join(', ')} answered 200, and the same request again returned the same result marked replayed` +
       `; another body under a used key was refused with 409. After a restart, ${writes.length} keyed writes sent at once all succeeded and replayed` +
+      `, while 30 agents and 30 apps each opened a new connection at once and were all answered (slowest ${slowest} ms)` +
       `. Server peak resident memory: ${peak} MiB.` +
       (shared ? '' : ' Shared chat and groups left out: this Server does not offer them.');
   }, ['enroll', 'send', 'answer', 'chat', 'shared-groups']);
