@@ -130,8 +130,10 @@ def stack_fixture():
         if member and c2.sh(["tar", "-xzf", package, "-C", os.path.dirname(dest), member], log) == 0:
             shutil.move(os.path.join(os.path.dirname(dest), member), dest)
     if not os.path.isfile(dest):
-        c2.sh(["curl", "-fsSL", "-o", dest,
-               "https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack"], log)
+        if c2.sh(["curl", "-fsSL", "-o", dest,
+                  "https://raw.githubusercontent.com/clickety-clacks/harklight-server/main/scripts/e2e-stack/stack"], log):
+            if os.path.exists(dest):
+                os.remove(dest)  # a failed transfer may leave a partial file
     if not os.path.isfile(dest):
         return None
     os.chmod(dest, 0o755)
