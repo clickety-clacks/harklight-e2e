@@ -243,7 +243,10 @@ async function runJourney() {
     }
     people.duration_ms = Date.now() - began;
   }
-  if (people.status === 'pass') await keyedWritesJourney(origin, page, ports, start, pkg, ready);
+  if (people.status === 'pass') {
+    await keyedWritesJourney(origin, page, ports, start, pkg, ready);
+    await chatRankingJourney(origin, page, ports, start, ready);
+  }
   const olderThanIdleExpiry = version && releaseTag === `v${version[1]}` &&
     (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 75));
   if (olderThanIdleExpiry) {
@@ -292,7 +295,7 @@ function serverPeakMiB() {
 // one, marked replayed. Then, after a restart, the app sends a burst of keyed
 // writes at once, as reconnecting devices do.
 async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
-  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, and a burst of keyed writes right after a restart all succeed', async () => {
+  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, and a burst of keyed writes and new connections right after a restart all succeed', async () => {
     const run = randomBytes(4).toString('hex');
     const flags = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' };
     assert.ok(owner && secondPersonId, 'the journey has no owner or second person');
@@ -429,7 +432,22 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
       ...Array.from({ length: 6 }, (_, n) => ['POST', `/v2/items/${replied.item_id}/replies`, { text: `Burst reply ${n + 1} ${run}` }]),
       ...(sharedItem ? Array.from({ length: 3 }, (_, n) => ['POST', `/v2/items/${sharedItem.item_id}/replies`, { text: `Burst shared reply ${n + 1} ${run}` }]) : []),
     ].map(write => [...write, randomUUID()]);
+    // Alongside them, agents and apps open new connections at once, each its own TLS handshake.
+    const web = new URL(origin);
+    const fresh = () => new Promise((done, fail) => {
+      const request = https.request({ host: web.hostname, port: web.port, path: '/v2/inbox', agent: false, rejectUnauthorized: false,
+        headers: { authorization: `Bearer ${bearer}` } }, response => { response.resume(); response.on('end', () => done(response.statusCode)); });
+      request.on('error', fail);
+      request.end();
+    });
+    const timed = async open => { const began = Date.now(); const status = await open(); return { status, ms: Date.now() - began }; };
+    const connecting = Promise.all([
+      ...Array.from({ length: 30 }, () => timed(async () => (await agent.request('GET', '/v2/inbox')).status)),
+      ...Array.from({ length: 30 }, () => timed(fresh))]);
     const firsts = await Promise.all(writes.map(([method, path, data, key]) => call(method, path, data, { 'idempotency-key': key })));
+    const connections = await connecting;
+    connections.forEach(({ status }, n) => assert.equal(status, 200, `${n < 30 ? 'agent' : 'app'} connection ${n % 30 + 1}: ${status}`));
+    const slowest = Math.max(...connections.map(({ ms }) => ms));
     firsts.forEach((answer, n) => assert.equal(answer.status, 200, `burst write ${n + 1}: ${answer.status} ${JSON.stringify(answer.body)}`));
     const agains = await Promise.all(writes.map(([method, path, data, key]) => call(method, path, data, { 'idempotency-key': key })));
     agains.forEach((answer, n) => {
@@ -443,9 +461,163 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
 
     return `Each of ${covered.join(', ')} answered 200, and the same request again returned the same result marked replayed` +
       `; another body under a used key was refused with 409. After a restart, ${writes.length} keyed writes sent at once all succeeded and replayed` +
+      `, while 30 agents and 30 apps each opened a new connection at once and were all answered (slowest ${slowest} ms)` +
       `. Server peak resident memory: ${peak} MiB.` +
       (shared ? '' : ' Shared chat and groups left out: this Server does not offer them.');
   }, ['enroll', 'send', 'answer', 'chat', 'shared-groups']);
+}
+
+// Chats as the person's app sees them: unread replies after the read position,
+// the newest reply, the reply row and its level, through live reads, the change
+// feed and a restart. The normalized list is saved so two builds can be compared.
+async function chatRankingJourney(origin, page, ports, start, ready) {
+  const entry = setupRows.length;
+  await scenario('SH-08 Chats from two agents count the agent replies after the read position, through partial reads, replies arriving after a read, an answered request, a shared chat closed by its sender, the change feed and a restart', async () => {
+    const run = randomBytes(4).toString('hex');
+    const levels = ['low', 'normal', 'high', 'now'];
+    start({ ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' });
+    await ready();
+    const bearer = await signInApp(origin, page);
+    const agents = { a: await connectAgent(origin, page, ports, 'rank-agent-a'), b: await connectAgent(origin, page, ports, 'rank-agent-b') };
+    const app = await browser.newContext({ ignoreHTTPSErrors: true });
+    let features = null;
+    const call = async (method, path, data, headers = {}) => {
+      const response = await app.request.fetch(origin + path, { method, data, headers: {
+        authorization: `Bearer ${bearer}`, 'harklight-api-version': '2026-12-12', accept: 'application/json',
+        ...(features && { 'harklight-features': features }), ...(method !== 'GET' && { 'idempotency-key': randomUUID() }), ...headers } });
+      const text = await response.text();
+      assert.equal(response.status(), 200, `${method} ${path}: ${response.status()} ${text}`);
+      return text ? JSON.parse(text) : null;
+    };
+    const me = await call('GET', '/v2/me');
+    const shared = me.features?.shared_messages === true && (me.principal?.organization_ids ?? []).length > 0 && secondPersonId;
+    if (shared) features = 'shared_messages';
+
+    const session = randomUUID();
+    const replyUi = { schema: 'attention-client.actions/1', actions: [{ id: 'reply', label: 'Reply', kind: 'text' }] };
+    const name = label => `Chat ${label} ${run}`;
+    const sent = {};
+    const send = async (agent, label, recipients) => {
+      const answer = await agents[agent].request('POST', '/v2/agent/messages', { sender: `app:e2e/rank-${agent}`,
+        ...(recipients ? { recipients } : { session }), message: { title: name(label), created_at: Date.now(), message_type: 'request', answer_ui: replyUi } },
+        recipients ? { 'harklight-features': 'shared_messages' } : {});
+      assert.equal(answer.status, 200, `send ${label}: ${answer.status} ${JSON.stringify(answer.body)}`);
+      sent[label] = { agent, id: answer.body.message.item_id, shared: !!recipients };
+    };
+    const agentReply = async (label, n) => {
+      const { agent, id, shared: viaShared } = sent[label];
+      const answer = await agents[agent].request('POST', `/v2/agent/messages/${id}/replies`, { text: `${label} reply ${n}` },
+        viaShared ? { 'harklight-features': 'shared_messages' } : {});
+      assert.equal(answer.status, 200, `agent reply ${label} ${n}: ${answer.status} ${JSON.stringify(answer.body)}`);
+    };
+    const inbox = async () => {
+      const page = await call('GET', '/v2/inbox?limit=200');
+      return { page, items: Object.fromEntries(page.items.filter(i => i.message?.title?.endsWith(run)).map(i => [i.message.title, i])) };
+    };
+    const item = async label => {
+      const found = (await inbox()).items[name(label)];
+      assert.ok(found, `${name(label)} is not in the app's inbox`);
+      return found;
+    };
+    const agentReplies = async label => {
+      const id = (await item(label)).item_id;
+      const entries = (await call('GET', `/v2/items/${id}/entries?limit=200`)).entries;
+      return entries.filter(e => e.author === 'origin' && e.kind === 'reply').sort((x, y) => x.position - y.position);
+    };
+    // The app's chat state must match what the entries show: replies after the read position, the newest reply,
+    // and a reply row whose level is the highest unseen reply's, or the newest reply's when all are read.
+    const expectChat = async (label, unread, why) => {
+      const current = await item(label);
+      const replies = await agentReplies(label);
+      const chat = current.chat ?? {};
+      assert.equal(chat.unread_replies ?? 0, unread, `${label} ${why}: unread ${JSON.stringify(chat)}`);
+      if (!replies.length) { assert.equal(chat.reply_group, undefined, `${label} has no agent reply but a reply row`); return current; }
+      assert.equal(chat.last_origin_reply, replies.at(-1).entry_id, `${label} ${why}: the newest agent reply`);
+      assert.notEqual(chat.reply_group, undefined, `${label} ${why}: no reply row`);
+      assert.ok(chat.reply_rank_key, `${label} ${why}: the reply row has no place in the list`);
+      const counted = unread ? replies.slice(-unread) : replies.slice(-1);
+      const expected = counted.map(r => r.priority?.level).filter(Boolean)
+        .reduce((best, level) => levels.indexOf(level) > levels.indexOf(best) ? level : best, undefined);
+      if (expected) assert.equal(chat.reply_priority?.level, expected, `${label} ${why}: reply row level`);
+      return current;
+    };
+    const readThrough = async (label, n) => {
+      const replies = await agentReplies(label);
+      await call('PUT', `/v2/items/${(await item(label)).item_id}/read-position`, { entry_id: replies[n - 1].entry_id });
+      assert.equal((await item(label)).chat.read_position, replies[n - 1].entry_id, `${label}: read position`);
+    };
+    // A client with shared messages resumes the feed with the snapshot's continuation token.
+    const { page: baseline } = await inbox();
+    const startRev = baseline.rev;
+    const continuation = baseline.continuation ? { 'harklight-continuation': baseline.continuation } : {};
+
+    await send('a', 'X'); await send('b', 'Y'); await send('a', 'W');
+    for (const n of [1, 2, 3]) await agentReply('X', n);
+    for (const n of [1, 2]) await agentReply('Y', n);
+    await expectChat('X', 3, 'after three replies'); await expectChat('Y', 2, 'after two replies'); await expectChat('W', 0, 'with no reply');
+    await readThrough('X', 2);
+    await expectChat('X', 1, 'read through the second reply');
+    await agentReply('X', 4);
+    await expectChat('X', 2, 'a reply arrived after the read');
+    await readThrough('Y', 2);
+    await expectChat('Y', 0, 'read through the last reply');
+    const x = await item('X');
+    await call('POST', `/v2/items/${x.item_id}/answer`, { request_revision: x.request_revision, comment: `Answered ${run}` });
+    await agentReply('X', 5);
+    const answered = await expectChat('X', 3, 'answered, then another reply');
+    assert.ok(answered.chat.closes_at_ms, 'an answered request has a Chat closing time');
+    const covered = ['two agents', 'partial reads', 'replies after a read', 'an answered request'];
+    if (shared) {
+      await send('a', 'S', { kind: 'people', people: [owner, secondPersonId] });
+      for (const n of [1, 2, 3]) await agentReply('S', n);
+      await expectChat('S', 3, 'shared, after three replies');
+      await readThrough('S', 1);
+      await expectChat('S', 2, 'shared, read through the first reply');
+      const closed = await agents.a.request('POST', `/v2/agent/messages/${sent.S.id}/chat/close`, {}, { 'harklight-features': 'shared_messages' });
+      assert.equal(closed.status, 200, `chat close: ${closed.status} ${JSON.stringify(closed.body)}`);
+      const after = await expectChat('S', 2, 'shared, closed by its sender');
+      assert.equal(after.chat.closed, true, 'the shared chat is not closed');
+      covered.push('a shared chat closed by its sender');
+    }
+
+    // The list as the app draws it, without run-specific names and keys.
+    const snapshot = async () => {
+      const { page: list, items } = await inbox();
+      const rows = Object.values(items);
+      const plain = title => title.replace(` ${run}`, '');
+      return {
+        order: rows.slice().sort((p, q) => (p.rank.key < q.rank.key ? -1 : 1)).map(i => [plain(i.message.title), i.rank.section, i.rank.group ?? null, i.rank.level ?? null]),
+        reply_rows: rows.filter(i => i.chat?.reply_rank_key).sort((p, q) => (p.chat.reply_rank_key < q.chat.reply_rank_key ? -1 : 1))
+          .map(i => [plain(i.message.title), i.chat.reply_group, i.chat.reply_priority?.level ?? null]),
+        chats: Object.fromEntries(rows.map(i => [plain(i.message.title), i.chat?.unread_replies ?? 0])),
+        counts: list.counts,
+      };
+    };
+    const live = await snapshot();
+
+    // The change feed brings a client that synced before this journey to the same chat state.
+    const latest = {};
+    for (let after = startRev, more = true; more;) {
+      const batch = await call('GET', `/v2/changes?after=${after}`, undefined, continuation);
+      for (const change of batch.changes) if (change.kind === 'item' && change.data?.message?.title?.endsWith(run)) latest[change.data.message.title] = change.data;
+      more = batch.more; after = batch.rev;
+    }
+    for (const [title, data] of Object.entries(latest))
+      assert.equal(data.chat?.unread_replies ?? 0, live.chats[title.replace(` ${run}`, '')], `${title}: the change feed's unread replies`);
+    assert.equal(Object.keys(latest).length, Object.keys(live.chats).length, 'the change feed lacks some of the chats');
+
+    // A restart rebuilds the same list from the store.
+    await stopServer();
+    start({ ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' });
+    await ready();
+    assert.deepEqual(await snapshot(), live, 'after a restart the list differs');
+    await app.close();
+    writeFileSync(join(out, 'chat-ranking.json'), JSON.stringify(live, null, 2));
+    setupRows[entry].evidence = 'chat-ranking.json';
+    return `Unread replies, the newest reply, the reply row and its level matched the entries through ${covered.join(', ')}; ` +
+      `the change feed and a restart gave the same chat state. List: ${JSON.stringify(live)}` +
+      (shared ? '' : ' Shared chat left out: this Server does not offer it.');
+  }, ['chat', 'inbox', 'shared-groups']);
 }
 
 async function idleExpiryJourney(page, origin, start) {
