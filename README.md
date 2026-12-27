@@ -249,6 +249,16 @@ answered; the row reports the slowest connection. The row reports the
 Server's peak resident memory but does not judge it. A Server without shared
 messages and groups runs the rest and says so.
 
+SH-08 then has two agents send requests in an agent session and reply in their
+chats while the owner's app reads part of one chat and all of another, receives
+replies after a read, and answers a request. On a Server with shared messages, a
+shared chat is also partly read and then closed by its sender. After each step the
+app's unread reply count, newest reply, reply row and reply row level must match
+the chat's entries. The change feed must bring an earlier client to the same unread
+counts, and a restart must rebuild the same list. The normalized list (order,
+reply rows, unread counts and inbox counts) is saved as `chat-ranking.json` in the
+leg's artifact so two Server builds can be compared.
+
 To run just the journey against a local package:
 
 ```sh
