@@ -840,11 +840,11 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       }
       return { rev: first.rev, token: first.next_page, changes };
     };
-    const agentFeed = async after => {
+    const agentFeed = async (after, feedSession = session) => {
       const changes = [];
       let rev = after;
       for (let more = true; more;) {
-        const batch = await agentGet(`/v2/agent/changes?after=${rev}&session=${session}`);
+        const batch = await agentGet(`/v2/agent/changes?after=${rev}&session=${feedSession}`);
         changes.push(...batch.changes);
         more = batch.more; rev = batch.rev;
       }
@@ -857,7 +857,16 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         const label = labelOf(c.data?.item_id);
         if (!label || label === 'Z') continue;
         let path = null;
-        if (c.kind === 'entry' && c.data.author === 'person') path = `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/receipt`;
+        if (c.kind === 'entry' && c.data.author === 'person') {
+          path = `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/receipt`;
+          // The agent reports using each file the person attached.
+          for (const file of c.data.files ?? []) {
+            const used = await agent.request('POST', `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/file-use`,
+              { file_id: file.file_id, transfer: 'transferred', use: 'used' });
+            assert.equal(used.status, 200, `file-use on ${label}: ${used.status} ${JSON.stringify(used.body)}`);
+            fileUses.push({ label, item_id: c.data.item_id, entry_id: c.data.entry_id, file });
+          }
+        }
         else if (c.kind === 'message' && c.data.terminal) path = `/v2/agent/messages/${c.data.item_id}/receipt`;
         if (!path) continue;
         const answer = await agent.request('POST', path, { outcome: 'handed' });
@@ -866,9 +875,52 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       }
       return confirmed;
     };
+    // The file-use reports and the files they name, as the agent reads them back.
+    const fileUses = [];
+    const fileUseBack = async stage => {
+      const back = [];
+      for (const use of fileUses) {
+        const page = await agentGet(`/v2/agent/messages/${use.item_id}/entries?limit=200`);
+        const entry = page.entries.find(e => e.entry_id === use.entry_id);
+        const report = entry?.delivery?.file_uses?.find(u => u.file_id === use.file.file_id);
+        const expect = use.expect === undefined ? { transfer: 'transferred', use: 'used' } : use.expect;
+        if (expect) assert.deepEqual(report && Object.fromEntries(Object.keys(expect).map(k => [k, report[k]])), expect, `${stage}: the file-use report on ${use.label}`);
+        const bytes = await agent.download(use.file.file_id);
+        assert.equal(bytes.status, 200, `${stage}: the agent downloads ${use.file.name}`);
+        assert.equal(createHash('sha256').update(bytes.body).digest('hex'), use.file.sha256, `${stage}: ${use.file.name} bytes`);
+        back.push([use.label, use.file.name, report?.transfer ?? null, report?.use ?? null]);
+      }
+      return back;
+    };
     const agentSide = async cursor => ({ feed: rows((await agentFeed(cursor)).changes), baseline: rows((await baseline()).changes) });
 
     const result = {};
+    // P, in a conversation of its own: a person's turn with a file on a chat with no agent reply. The agent takes
+    // the turn from its feed, hands it on and reports using the file; then the person answers, so the next start
+    // with parking on leaves the chat on disk.
+    const pSession = randomUUID();
+    const pSent = await agent.request('POST', '/v2/agent/messages', { sender: 'app:e2e/parking', session: pSession,
+      message: { title: `Parked P ${run}`, created_at: Date.now(), message_type: 'request', answer_ui: replyUi } });
+    assert.equal(pSent.status, 200, `send P: ${pSent.status} ${JSON.stringify(pSent.body)}`);
+    sent.P = { id: pSent.body.message.item_id, shared: false };
+    const pUpload = await app.request.fetch(`${origin}/v2/files`, { method: 'POST', data: Buffer.from(`file for P ${'p'.repeat(3000)}`),
+      headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/octet-stream', 'idempotency-key': randomUUID(),
+        'content-disposition': "attachment; filename*=UTF-8''p-notes.txt" } });
+    assert.equal(pUpload.status(), 201, `P upload: ${pUpload.status()}`);
+    await ok('POST', `/v2/items/${sent.P.id}/replies`, { text: 'A file for P', file_ids: [(await pUpload.json()).file_id] });
+    const pTurn = (await agentFeed(0, pSession)).changes.find(c => c.kind === 'entry' && c.data.item_id === sent.P.id && c.data.author === 'person');
+    assert.ok(pTurn?.data.files?.length, 'the agent feed serves P\'s turn with its file');
+    const pPath = `/v2/agent/messages/${sent.P.id}/entries/${pTurn.data.entry_id}`;
+    const pHanded = await agent.request('POST', `${pPath}/receipt`, { outcome: 'handed' });
+    assert.equal(pHanded.status, 200, `P receipt: ${pHanded.status} ${JSON.stringify(pHanded.body)}`);
+    const pUsed = await agent.request('POST', `${pPath}/file-use`, { file_id: pTurn.data.files[0].file_id, use: 'used' });
+    assert.equal(pUsed.status, 200, `P file-use: ${pUsed.status} ${JSON.stringify(pUsed.body)}`);
+    assert.equal(pUsed.body?.use, 'used', `P file-use: ${JSON.stringify(pUsed.body)}`);
+    // A report of use alone is not shown on the turn's delivery (a report with a transfer is), so for P what the
+    // turn shows is recorded and compared, not required.
+    fileUses.push({ label: 'P', item_id: sent.P.id, entry_id: pTurn.data.entry_id, file: pTurn.data.files[0], expect: null });
+    assert.equal((await answer('P')).status, 200, 'P answered');
+
     const served = await baseline();
     const cursor = served.rev;
     result.agent_first = { baseline: rows(served.changes), confirmed: await confirm(served.changes) };
@@ -876,6 +928,8 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // The agent goes away; its chats park and the Server restarts.
     await restart(env);
     result.replayed_after_park = await replay('after the first parking start');
+    assert.ok(fileUses.length > 0, 'the agent reported using no file');
+    result.file_uses_after_park = await fileUseBack('after the first parking start');
     // It comes back with its old cursor and asks for a fresh baseline, which serves nothing it confirmed. Retrying
     // its first baseline page still serves Z, which it never confirmed.
     result.agent_after_park = await agentSide(cursor);
@@ -954,6 +1008,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     }
     assert.equal((await asMember('GET', '/v2/me')).status, 401, 'the deleted member is signed out');
     await wholeOnX('after a restart');
+    result.file_uses_after_restart = await fileUseBack('after a restart');
     result.deleted = await view();
     result.agent_deleted = await agentSide(cursor);
     await restart(env);
@@ -964,6 +1019,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     await restart(base);
     assert.deepEqual(await view(), result.deleted, 'a start with parking off after one with it on changed the chats');
     await wholeOnX('after a start with parking off');
+    assert.deepEqual(await fileUseBack('after a start with parking off'), result.file_uses_after_park, 'a start with parking off changed the file-use reports');
     assert.deepEqual(await agentSide(cursor), result.agent_deleted, 'a start with parking off serves the agent something else');
     assert.equal(server.exitCode, null);
     await app.close();
@@ -1175,9 +1231,9 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
     '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=agent'], { stdio: 'pipe' });
   const call = (options, body) => new Promise((done, fail) => {
     const request = https.request({ host: 'localhost', agent: false, rejectUnauthorized: false, ...options }, response => {
-      let text = '';
-      response.on('data', part => { text += part; });
-      response.on('end', () => done({ status: response.statusCode, text, headers: response.headers }));
+      const parts = [];
+      response.on('data', part => { parts.push(part); });
+      response.on('end', () => { const bytes = Buffer.concat(parts); done({ status: response.statusCode, text: bytes.toString('utf8'), bytes, headers: response.headers }); });
       response.on('error', fail);
     });
     request.on('error', fail);
@@ -1205,6 +1261,11 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
       headers: { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'idempotency-key': randomUUID(),
         'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` } }, bytes);
     return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null };
+  };
+  // A stored file's bytes.
+  status.download = async fileId => {
+    const answer = await call({ port: devicePort, path: `/v2/files/${fileId}`, method: 'GET', key: readFileSync(key), cert: readFileSync(cert) });
+    return { status: answer.status, body: answer.bytes };
   };
   return status;
 }

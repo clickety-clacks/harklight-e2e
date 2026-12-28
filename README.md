@@ -289,7 +289,14 @@ on) everything it is served except on one chat. With parking on, the closed chat
 agent-feed entries then leave memory. After the restart the agent reads its feed
 from its saved cursor and takes a fresh baseline, which must serve nothing it
 confirmed, and a retry of its first baseline page must still serve the chat it
-never confirmed. It then replies and reports a result by key on a parked chat
+never confirmed. On the person's turn with a file, the agent also reports using
+the file (a file-use report); after the first restart with parking on, after a
+later restart and after the start with parking off, the agent must read the
+report back on that turn and download the file with the same sha256. A further
+chat, in a conversation of its own and with no agent reply, has a person's turn
+with a file; the agent takes it from its feed, hands it on and reports using the
+file, and then the person answers, so the next start with parking on leaves that
+chat on disk and must still come up. It then replies and reports a result by key on a parked chat
 and confirms what its feed serves next. After each later restart, and after the
 start with parking off, its feed from the saved cursor and a fresh baseline must
 be unchanged. All of this must match between parking off and on. Each pass ends with a
