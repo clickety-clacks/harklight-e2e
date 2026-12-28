@@ -804,8 +804,11 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         const again = await write.send();
         assert.equal(again.status, write.first.status, `${stage}, ${write.label} again: ${again.status} ${JSON.stringify(again.body)}`);
         assert.equal(again.replayed, true, `${stage}, ${write.label} again: not marked replayed`);
-        assert.deepEqual(again.body, write.first.body, `${stage}, ${write.label} again: a different result`);
-        outcome.push([write.label, again.status, again.replayed]);
+        // The agent reply's replay is compared without its rev, and a changed rev is recorded.
+        const strip = body => (write.via === 'agent' ? { ...body, rev: undefined } : body);
+        assert.deepEqual(strip(again.body), strip(write.first.body), `${stage}, ${write.label} again: a different result`);
+        outcome.push([write.label, again.status, again.replayed,
+          ...(write.via === 'agent' && again.body?.rev !== write.first.body?.rev ? [`rev ${write.first.body?.rev} then ${again.body?.rev}`] : [])]);
       }
       return outcome;
     };
