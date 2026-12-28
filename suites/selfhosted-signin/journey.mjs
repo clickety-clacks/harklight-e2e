@@ -246,6 +246,7 @@ async function runJourney() {
   if (people.status === 'pass') {
     await keyedWritesJourney(origin, page, ports, start, pkg, ready);
     await chatRankingJourney(origin, page, ports, start, ready);
+    await parkedChatsJourney(origin, page, ports, start, pkg, ready);
   }
   const olderThanIdleExpiry = version && releaseTag === `v${version[1]}` &&
     (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 75));
@@ -618,6 +619,201 @@ async function chatRankingJourney(origin, page, ports, start, ready) {
       `the change feed and a restart gave the same chat state. List: ${JSON.stringify(live)}` +
       (shared ? '' : ' Shared chat left out: this Server does not offer it.');
   }, ['chat', 'inbox', 'shared-groups']);
+}
+
+// Closed, fully read chats leave the Server's memory when parking is on
+// (ATTENTION_SERVER_PARK_CLOSED_CHATS). The same steps run with parking off and
+// on, and everything a person or an agent can see must come out the same.
+async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
+  const base = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' };
+  const parking = { ...base, ATTENTION_SERVER_PARK_CLOSED_CHATS: '1', ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS: '0' };
+  const harklight = join(pkg, 'bin/harklight');
+  const store = join(state, 'relay.sqlite3');
+  const stopped = { ...process.env, HOME: root, ATTENTION_SERVER_ENABLE: '0' };
+  // The Server looks for chats to park a second after it starts.
+  const restart = async env => { await stopServer(); start(env); await ready(); await new Promise(r => setTimeout(r, 3000)); };
+
+  // A person of the organization, signed in on the Web in a browser of their own.
+  async function addPerson(name, env) {
+    const [cert, key] = [join(root, `${name}.pem`), join(root, `${name}.key`)];
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-days', '2', '-subj', '/CN=Harklight owner',
+      '-keyout', key, '-out', cert, '-addext', 'basicConstraints=critical,CA:FALSE',
+      '-addext', 'keyUsage=critical,digitalSignature', '-addext', 'extendedKeyUsage=clientAuth'], { stdio: 'pipe' });
+    await stopServer();
+    const person = execFileSync(harklight, ['operator', 'bootstrap', '--store', store, '--owner-cert', cert],
+      { env: stopped, encoding: 'utf8' }).trim().split('\n').at(-1);
+    execFileSync(harklight, ['operator', 'organization-add', '--store', store, '--person', person], { env: stopped, stdio: 'pipe' });
+    start(env);
+    await ready();
+    const deadline = Date.now() + 60000;
+    let output;
+    while (true) {
+      try {
+        output = execFileSync(harklight, ['owner', 'sign-in-code', '--connect', '127.0.0.1', '--name', 'localhost', '--port', String(ports[2]),
+          '--ca', join(state, 'tls/ca.pem'), '--cert', cert, '--key', key, '--person', person], { env: { ...process.env, HOME: root }, encoding: 'utf8', stdio: 'pipe' });
+        break;
+      } catch (error) { if (Date.now() >= deadline || server.exitCode !== null) throw error; await new Promise(r => setTimeout(r, 500)); }
+    }
+    const browserPage = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+    await browserPage.goto(origin + '/sign-in');
+    const code = /One-time code: (\S+)/.exec(output)[1];
+    assert.equal(await browserPage.evaluate(async code => (await fetch('/sign-in/code', { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }) })).status, code), 200, `${name} signs in`);
+    return { person, browserPage };
+  }
+
+  async function once(park) {
+    const run = randomBytes(4).toString('hex');
+    const plain = text => text.replaceAll(` ${run}`, '');
+    const env = park ? parking : base;
+    const { person: member, browserPage: memberPage } = await addPerson(`park-member-${park}`, base);
+    const bearer = await signInApp(origin, page);
+    const agent = await connectAgent(origin, page, ports, `park-agent-${park}`);
+    const app = await browser.newContext({ ignoreHTTPSErrors: true });
+    const call = async (method, path, data, headers = {}) => {
+      const response = await app.request.fetch(origin + path, { method, data, headers: {
+        authorization: `Bearer ${bearer}`, 'harklight-api-version': '2026-12-12', accept: 'application/json',
+        'harklight-features': 'shared_messages', ...(method !== 'GET' && { 'idempotency-key': randomUUID() }), ...headers } });
+      const text = await response.text();
+      return { status: response.status(), body: text ? JSON.parse(text) : null };
+    };
+    const ok = async (method, path, data, headers) => {
+      const answer = await call(method, path, data, headers);
+      assert.equal(answer.status, 200, `${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
+      return answer.body;
+    };
+    const asMember = (method, path, data) => memberPage.evaluate(async ({ method, path, data }) => {
+      const response = await fetch(path, { method, headers: { 'content-type': 'application/json', 'harklight-api-version': '2026-12-12',
+        'harklight-features': 'shared_messages', ...(method !== 'GET' && { 'idempotency-key': crypto.randomUUID() }) },
+        body: data === undefined ? undefined : JSON.stringify(data) });
+      const text = await response.text();
+      return { status: response.status, body: text ? JSON.parse(text) : null };
+    }, { method, path, data });
+
+    const session = randomUUID();
+    const replyUi = { schema: 'attention-client.actions/1', actions: [{ id: 'reply', label: 'Reply', kind: 'text' }] };
+    const sent = {};
+    const send = async (label, recipients) => {
+      const answer = await agent.request('POST', '/v2/agent/messages', { sender: 'app:e2e/parking',
+        ...(recipients ? { recipients } : { session }), message: { title: `Parked ${label} ${run}`, created_at: Date.now(), message_type: 'request', answer_ui: replyUi } },
+        recipients ? { 'harklight-features': 'shared_messages' } : {});
+      assert.equal(answer.status, 200, `send ${label}: ${answer.status} ${JSON.stringify(answer.body)}`);
+      sent[label] = { id: answer.body.message.item_id, shared: !!recipients };
+    };
+    const agentReply = async (label, n) => {
+      const answer = await agent.request('POST', `/v2/agent/messages/${sent[label].id}/replies`, { text: `${label} reply ${n}` },
+        sent[label].shared ? { 'harklight-features': 'shared_messages' } : {});
+      assert.equal(answer.status, 200, `agent reply ${label} ${n}: ${answer.status} ${JSON.stringify(answer.body)}`);
+    };
+    const items = async (via = 'app') => {
+      const list = via === 'app' ? await ok('GET', '/v2/inbox?limit=200') : (await asMember('GET', '/v2/inbox?limit=200')).body;
+      return { list, byLabel: Object.fromEntries(list.items.filter(i => i.message?.title?.endsWith(run)).map(i => [plain(i.message.title).replace('Parked ', ''), i])) };
+    };
+    const entries = async (id, via = 'app') => {
+      const page = via === 'app' ? await ok('GET', `/v2/items/${id}/entries?limit=200`) : (await asMember('GET', `/v2/items/${id}/entries?limit=200`)).body;
+      return page.entries.slice().sort((a, b) => a.position - b.position);
+    };
+    const readThrough = async (label, n, via = 'app') => {
+      const item = (await items(via)).byLabel[label];
+      const origin = (await entries(item.item_id, via)).filter(e => e.author === 'origin' && e.kind === 'reply');
+      const body = { entry_id: origin[n - 1].entry_id };
+      if (via === 'app') await ok('PUT', `/v2/items/${item.item_id}/read-position`, body);
+      else assert.equal((await asMember('PUT', `/v2/items/${item.item_id}/read-position`, body)).status, 200, `${label}: the member's read`);
+    };
+    const answer = async label => {
+      const item = (await items()).byLabel[label];
+      return call('POST', `/v2/items/${item.item_id}/answer`, { request_revision: item.request_revision, comment: `Done with ${label}` });
+    };
+
+    // What the person sees of every chat in this run, without run-specific ids and keys.
+    const view = async (via = 'app') => {
+      const { byLabel } = await items(via);
+      const chats = {};
+      for (const [label, item] of Object.entries(byLabel).sort()) {
+        const all = await entries(item.item_id, via);
+        const index = id => (id == null ? null : all.findIndex(e => e.entry_id === id));
+        chats[label] = {
+          entries: all.map(e => [e.author, e.kind, e.text ? plain(e.text) : null, e.state ?? null, e.priority?.level ?? null]),
+          unread: item.chat?.unread_replies ?? 0, read_position: index(item.chat?.read_position), newest: index(item.chat?.last_origin_reply),
+          reply_group: item.chat?.reply_group ?? null, reply_level: item.chat?.reply_priority?.level ?? null,
+          closed: item.chat?.closed ?? false, terminal: item.terminal?.state ?? null, section: item.rank?.section ?? null };
+      }
+      const order = Object.entries(byLabel).sort(([, p], [, q]) => (p.rank.key < q.rank.key ? -1 : 1)).map(([label]) => label);
+      return { order, chats };
+    };
+
+    // Closed and fully read: X, Y, Z and the shared S, for both people. K keeps an unread reply.
+    for (const label of ['X', 'Y', 'Z', 'K']) await send(label);
+    await send('S', { kind: 'people', people: [owner, member] });
+    for (const label of ['X', 'Y', 'Z', 'K', 'S']) { await agentReply(label, 1); await agentReply(label, 2); }
+    for (const label of ['X', 'Y', 'Z', 'S']) await readThrough(label, 2);
+    await readThrough('K', 1);
+    await readThrough('S', 2, 'member');
+    for (const label of ['X', 'Y', 'Z', 'K', 'S']) assert.equal((await answer(label)).status, 200, `${label} answered`);
+
+    const result = {};
+    await restart(env);
+    result.parked = { app: await view(), member: await view('member') };
+    const { list: before } = await items();
+    const continuation = before.continuation ? { 'harklight-continuation': before.continuation } : {};
+
+    // Reads stayed what they were; now writes to the chats.
+    const x = (await items()).byLabel.X;
+    await ok('POST', `/v2/items/${x.item_id}/replies`, { text: 'A late word on X' });
+    await agentReply('Y', 3);
+    const again = await answer('X');
+    result.answer_again = [again.status, again.body?.error ?? null];
+    await readThrough('Z', 1);
+    const s = (await items('member')).byLabel.S;
+    assert.equal((await asMember('POST', `/v2/items/${s.item_id}/replies`, { text: 'A late word on S' })).status, 200, 'the member replies on S');
+    result.written = { app: await view(), member: await view('member') };
+
+    // The change feed from before the writes brings each written chat once per change, as the writes made them.
+    const changed = {};
+    for (let after = before.rev, more = true; more;) {
+      const batch = await ok('GET', `/v2/changes?after=${after}`, undefined, continuation);
+      for (const change of batch.changes)
+        if (change.kind === 'item' && change.data?.message?.title?.endsWith(run)) {
+          const label = plain(change.data.message.title).replace('Parked ', '');
+          changed[label] = [(changed[label]?.[0] ?? 0) + 1, change.data.chat?.unread_replies ?? 0];
+        }
+      more = batch.more; after = batch.rev;
+    }
+    result.feed = Object.fromEntries(Object.entries(changed).sort());
+    for (const [label, [, unread]] of Object.entries(changed))
+      assert.equal(unread, result.written.app.chats[label].unread, `${label}: the feed's last unread count`);
+
+    // A restart parks what is due again and loses nothing.
+    await restart(env);
+    assert.deepEqual({ app: await view(), member: await view('member') }, result.written, 'after a restart the chats differ');
+
+    // Deleting an account whose chats are parked.
+    for (const operation of ['lock', 'delete']) {
+      const response = await page.request.post(`${origin}/people/${member}/${operation}`, { form: { confirm: operation }, headers: { origin } });
+      assert.ok(response.status() < 400, `${operation} the member: ${response.status()}`);
+    }
+    assert.equal((await asMember('GET', '/v2/me')).status, 401, 'the deleted member is signed out');
+    result.deleted = await view();
+    await restart(env);
+    assert.deepEqual(await view(), result.deleted, 'after deleting the member and a restart the chats differ');
+    assert.equal(server.exitCode, null);
+    await app.close();
+    await memberPage.context().close();
+    return result;
+  }
+
+  const entry = setupRows.length;
+  await scenario('SH-09 With closed chats parked, reads, a late person or agent reply, a repeated answer, a read position moved back, the change feed, restarts and deleting an account give the same chats as with parking off', async () => {
+    const off = await once(false);
+    const on = await once(true);
+    writeFileSync(join(out, 'chat-parking.json'), JSON.stringify({ off, on }, null, 2));
+    setupRows[entry].evidence = 'chat-parking.json';
+    assert.deepEqual(on, off, 'parking changed what a person sees');
+    return 'Five answered chats (three fully read, one with an unread reply, one shared with a second person) went through the same steps with parking off and on: ' +
+      'reads after the first park, a late person reply, an agent reply, a repeated answer refused as ' + JSON.stringify(off.answer_again) +
+      ', a read position moved back, the member\'s late shared reply, the change feed from before the writes, two restarts and deleting the second person. ' +
+      'Both gave identical entries, read positions, unread counts, reply rows, order and feed changes.';
+  }, ['chat', 'inbox', 'shared-groups', 'enroll']);
 }
 
 async function idleExpiryJourney(page, origin, start) {

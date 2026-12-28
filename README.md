@@ -259,6 +259,22 @@ counts, and a restart must rebuild the same list. The normalized list (order,
 reply rows, unread counts and inbox counts) is saved as `chat-ranking.json` in the
 leg's artifact so two Server builds can be compared.
 
+SH-09 runs one set of steps twice, first with chat parking off and then with
+`ATTENTION_SERVER_PARK_CLOSED_CHATS=1` and `ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS=0`.
+With parking on, the Server moves closed, fully read chats out of memory a second
+after it starts. Each time a second person joins the organization, and an agent
+sends five requests that get replies and answers. Three are fully read, one keeps
+an unread reply, and one is shared with the second person and fully read by both
+people. After a restart the owner's app and the second person's browser read every
+chat. Then come a late person reply, an agent reply, a repeated answer (refused),
+a read position moved back and the second person's late shared reply. The change
+feed resumes from before those writes, and after another restart nothing must
+differ. Then the second person's account is deleted and the Server restarts once
+more. Entries, read positions, unread counts, reply rows, order and feed changes
+must be identical with parking off and on. Both are saved as
+`chat-parking.json`. Nothing outside the Server shows whether a chat is parked,
+so the row relies on the parking rules and the first look a second after start.
+
 To run just the journey against a local package:
 
 ```sh
