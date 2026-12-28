@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Server growth (SG): how much the Server's memory grows when every client reconnects at once and the apps
+write, on a store the size of a busy production account.
+
+  SG-01  A packaged Server, sign-in on, holds a production-shaped store (seeded below through the API). Ten
+         devices and five agents reconnect at the same moment: each device runs a full sync from its cursor,
+         opens the streaming feed and reads its inbox, profile and settings; each of the busy account's six
+         devices also sends three writes with an Idempotency-Key (two acknowledges and a reply), 18 in all; each
+         agent catches up with the released Agent (`read --all-sessions` from its cursor, then `messages`).
+         One burst runs the moment the Server listens (recorded, not judged: it includes start-up), then
+         WARM_BURSTS more on the same running Server, each after 20 s at rest. Before each warm burst the
+         kernel's peak (VmHWM) is reset; growth = that peak - the resident memory at rest just before.
+         The row fails when any warm burst grows the Server by more than BOUND_MIB.
+
+Store: one busy person with 1,040 items and 7,500 chat entries (250 chats of 30 entries) and a third of the
+items marked seen, four light people with 70 items each, message bodies around 160 bytes; six devices
+on the busy person, one device and one agent for each light person. Sign-in is on while the history is written,
+so the cursors the devices hold stay valid.
+
+  run --server-package <harklight-server-...tar.gz> --agent <harklight-agent> --out <dir>
+      [--server-tag vX] [--agent-tag vY] [--scale F]
+
+--scale shrinks the store (items, chats, light items) for trying the suite out; the bound is meant for 1.
+Writes <out>/result.json (contract C2 shape), <out>/summary.md and the evidence beside them. Exits 1 on a fail.
+Linux only: memory is read from /proc.
+"""
+import argparse, glob, hashlib, http.client, json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile
+import threading, time, traceback, uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import c2
+
+BOUND_MIB = 300
+WARM_BURSTS = 3
+REST_S = 20
+API_VERSION = "2026-12-23"
+BUSY_ITEMS, CHAT_ITEMS, REPLIES, LIGHT_PEOPLE, LIGHT_ITEMS, BODY_BYTES = 1040, 250, 30, 4, 70, 160
+DEVICES, WRITES, SSE_SECONDS, SEED_WORKERS = 6, 3, 8, 4
+SG01 = (f"SG-01 a reconnect burst with keyed app writes on a production-sized store grows the Server's memory by at "
+        f"most {BOUND_MIB} MiB over rest")
+WORDS = ("ledger review deploy window backlog estimate invoice retry cursor snapshot "
+         "handoff summary blocked waiting approved draft customer followup metrics rollout").split()
+
+p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+p.add_argument("--server-package", required=True)
+p.add_argument("--agent", required=True)
+p.add_argument("--out", required=True)
+p.add_argument("--server-tag")
+p.add_argument("--agent-tag")
+p.add_argument("--scale", type=float, default=1.0)
+a = p.parse_args()
+a.out, a.select = os.path.abspath(a.out), "all"
+a.agent, a.server_package = os.path.abspath(a.agent), os.path.abspath(a.server_package)
+os.makedirs(a.out, exist_ok=True)
+N_ITEMS, N_CHATS, N_LIGHT = (max(1, round(n * a.scale)) for n in (BUSY_ITEMS, CHAT_ITEMS, LIGHT_ITEMS))
+# Nothing from the caller's own Harklight setup reaches the Server, the fixture or the Agent.
+CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith(("HARKLIGHT_", "ATTENTION_"))}
+WORK = tempfile.mkdtemp(prefix="server-growth-")
+ROOT = f"{WORK}/stack"
+DEVICE_IDS, BASE = {}, {}
+LOG = open(f"{a.out}/server-growth.log", "a")
+D = [f"d{n}" for n in range(1, DEVICES + 1)]
+LD = [f"ld{n}" for n in range(1, LIGHT_PEOPLE + 1)]
+AGENTS = ["bot"] + [f"lbot{n}" for n in range(1, LIGHT_PEOPLE + 1)]
+
+
+def log(*parts):
+    line = " ".join([time.strftime("%H:%M:%S"), *map(str, parts)])
+    print(line, flush=True)
+    LOG.write(line + "\n")
+    LOG.flush()
+
+
+def sh(argv, env=None):
+    proc = subprocess.run(argv, capture_output=True, text=True, env=env or CLEAN_ENV, stdin=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(argv[:5])} failed rc={proc.returncode}: {(proc.stdout + proc.stderr)[-1500:]}")
+    return proc.stdout
+
+
+def text(n, seed):
+    out, i = [], seed
+    while sum(len(w) + 1 for w in out) < n:
+        out.append(WORDS[i % len(WORDS)] + str(i % 97))
+        i += 7
+    return " ".join(out)[:n]
+
+
+def parallel(fn, items, workers=SEED_WORKERS):
+    """fn(chunk) on interleaved slices of items, one thread each; re-raises the first error."""
+    errors = []
+
+    def run(chunk):
+        try:
+            fn(chunk)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+    threads = [threading.Thread(target=run, args=(items[w::workers],)) for w in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+
+
+# ---------------------------------------------------------------- HTTP client (the identity's certificate)
+class Client:
+    def __init__(self, stack, identity):
+        srv = stack["servers"]["main"]
+        self.port = srv["ports"]["device"]
+        ctx = ssl.create_default_context(cafile=srv["ca_file"])
+        ident = f"{srv['dir']}/identities/{identity}/identity"
+        ctx.load_cert_chain(f"{ident}/identity.pem", f"{ident}/identity.key")
+        self.ctx, self.conn = ctx, None
+
+    def connect(self, timeout=120):
+        self.conn = http.client.HTTPSConnection("localhost", self.port, context=self.ctx, timeout=timeout)
+
+    def request(self, method, path, body=None, headers=None):
+        """A request; one with a body carries an Idempotency-Key, as the apps send it."""
+        if self.conn is None:
+            self.connect()
+        h = {"accept": "application/json", "harklight-api-version": API_VERSION, **(headers or {})}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            h["content-type"] = "application/json"
+            h["idempotency-key"] = str(uuid.uuid4())
+        self.conn.request(method, path, body=data, headers=h)
+        r = self.conn.getresponse()
+        return r.status, r.read()
+
+    def close(self):
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+
+
+def must(status_raw, what):
+    status, raw = status_raw
+    if status not in (200, 201, 204):
+        raise RuntimeError(f"{what}: HTTP {status}: {raw[:400]!r}")
+    return json.loads(raw) if raw else {}
+
+
+# ---------------------------------------------------------------- the Server process
+def beam_pid(srv_dir):
+    """The Server's beam.smp: the one whose environment names this stack's Server folder."""
+    for comm in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            with open(comm) as f:
+                if f.read().strip() != "beam.smp":
+                    continue
+            pid = int(comm.split("/")[2])
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                if srv_dir.encode() in f.read():
+                    return pid
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def proc_mem(pid):
+    """VmRSS, VmHWM, RssAnon and RssFile in MiB."""
+    out = {}
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            if k in ("VmRSS", "VmHWM", "RssAnon", "RssFile"):
+                out[k] = int(v.split()[0]) / 1024
+    return out
+
+
+def proc_cpu(pid):
+    """CPU seconds the process has used (user + system)."""
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def clear_hwm(pid):
+    """Reset the kernel's peak resident memory (VmHWM) to the current resident memory."""
+    with open(f"/proc/{pid}/clear_refs", "w") as f:
+        f.write("5")
+
+
+def listening(port):
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+class Sampler(threading.Thread):
+    """Resident memory, anonymous memory, peak and CPU time of the Server every 20 ms, by phase."""
+
+    def __init__(self, pid, path):
+        super().__init__(daemon=True)
+        self.pid, self.path, self.phase, self.stop = pid, path, "start", False
+        self.peak = {}
+
+    def run(self):
+        with open(self.path, "w") as f:
+            f.write("t_s\tphase\trss_mib\tanon_mib\thwm_mib\tcpu_s\n")
+            t0 = time.monotonic()
+            while not self.stop:
+                try:
+                    m, cpu = proc_mem(self.pid), proc_cpu(self.pid)
+                except OSError:
+                    break
+                self.peak[self.phase] = max(self.peak.get(self.phase, 0), m["VmRSS"])
+                f.write(f"{time.monotonic() - t0:.3f}\t{self.phase}\t{m['VmRSS']:.1f}\t{m['RssAnon']:.1f}\t"
+                        f"{m['VmHWM']:.1f}\t{cpu:.2f}\n")
+                time.sleep(0.02)
+
+
+def start_server(stack, run_dir):
+    """The package's own `bin/attention_server start` on the fixture's settings, with sign-in on."""
+    srv = stack["servers"]["main"]
+    os.makedirs(run_dir, exist_ok=True)
+    extra = {"ATTENTION_SERVER_SIGN_IN_S1": "1",
+             "ATTENTION_SERVER_PUBLIC_BASE_URL": f"https://localhost:{srv['ports']['dashboard']}",
+             # The enrolled devices keep their certificates once sign-in is on.
+             "ATTENTION_SERVER_AUTH_MIGRATION_DEVICES": ",".join(DEVICE_IDS.values())}
+    exports = "".join(f"export {k}='{v}'; " for k, v in extra.items())
+    logf = open(f"{run_dir}/server.log", "w")
+    t0 = time.monotonic()
+    proc = subprocess.Popen(["bash", "-c", f'set -a; . "{srv["state_dir"]}/server.env"; . "{srv["dir"]}/fixture.env"; '
+                             f'{exports}exec "{srv["package_dir"]}/bin/attention_server" start'],
+                            env={**CLEAN_ENV, "HOME": f"{ROOT}/home"}, stdout=logf, stderr=logf,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    pid = None
+    while pid is None:
+        if proc.poll() is not None:
+            raise RuntimeError(f"the Server exited during start; see {run_dir}/server.log")
+        pid = beam_pid(srv["dir"])
+        time.sleep(0.005)
+    sampler = Sampler(pid, f"{run_dir}/rss.tsv")
+    sampler.start()
+    while not all(listening(srv["ports"][k]) for k in ("device", "enroll", "owner")):
+        if proc.poll() is not None:
+            raise RuntimeError(f"the Server exited during start; see {run_dir}/server.log")
+        if time.monotonic() - t0 > 300:
+            raise RuntimeError("the Server did not listen within 300 s")
+        time.sleep(0.01)
+    return proc, pid, sampler, time.monotonic() - t0
+
+
+def stop_server(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(60)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(10)
+
+
+# ---------------------------------------------------------------- the store
+def stack_cmd(*args):
+    return sh([sys.executable, "-I", STACK, *args])
+
+
+def load_stack():
+    with open(f"{ROOT}/stack.json") as f:
+        return json.load(f)
+
+
+def seed():
+    t = time.time()
+    people = ["owner"] + [f"light{n}" for n in range(1, LIGHT_PEOPLE + 1)]
+    stack_cmd("up", "--root", ROOT, "--server-package", a.server_package, "--people", ",".join(people))
+    stack_cmd("enroll", "--root", ROOT, "agent", "bot", "--agent", a.agent)
+    for d in D:
+        stack_cmd("enroll", "--root", ROOT, "device", d, "--agent", a.agent)
+    for n in range(1, LIGHT_PEOPLE + 1):
+        stack_cmd("enroll", "--root", ROOT, "agent", f"lbot{n}", "--person", f"light{n}", "--agent", a.agent)
+        stack_cmd("enroll", "--root", ROOT, "device", f"ld{n}", "--person", f"light{n}", "--agent", a.agent)
+    stack = load_stack()
+    for who in D + LD:
+        c = Client(stack, who)
+        DEVICE_IDS[who] = must(c.request("GET", "/v2/me"), "me")["principal"]["device_id"]
+        c.close()
+    stack_cmd("stop", "--root", ROOT)
+    timings = {"enrol_s": round(time.time() - t)}
+    log(f"stack up, {len(DEVICE_IDS)} devices and {len(AGENTS)} agents enrolled in {timings['enrol_s']} s")
+
+    # History is written by a Server started the way the measured one is, with sign-in on, so the cursors the
+    # devices hold stay valid afterwards.
+    proc, pid, sampler, _ = start_server(stack, f"{a.out}/seed")
+    try:
+        for who in D + LD:
+            c = Client(stack, who)
+            BASE[who] = must(c.request("GET", "/v2/inbox"), "inbox")["rev"]
+            c.close()
+        for who in AGENTS:
+            BASE[who] = 0
+        now = int(time.time() * 1000)
+        counts = {"items": 0, "light_items": 0, "chat_entries": 0, "seen": 0}
+        lock = threading.Lock()
+
+        def send_all(agent, count, label):
+            ids = {}
+            sessions = [str(uuid.uuid4()) for _ in range(count // 40 + 1)]  # an agent session per 40 messages
+
+            def send(ns):
+                c = Client(stack, agent)
+                for n in ns:
+                    message = {"title": f"{label} {n}: " + text(30 + n % 40, n), "created_at": now - (count - n) * 60000}
+                    if n % 4:
+                        message["body"] = text(BODY_BYTES // 2 + (n * 37) % BODY_BYTES, n)
+                    body = {"sender": f"app:e2e/seed{n % 5}", "session": sessions[n // 40], "message": message}
+                    item = must(c.request("POST", "/v2/agent/messages", body), "send")["message"]["item_id"]
+                    with lock:
+                        ids[n] = item
+                c.close()
+            parallel(send, list(range(count)))
+            return [ids[n] for n in range(count)]
+
+        t0 = time.time()
+        ids = send_all("bot", N_ITEMS, "Seeded message")
+        counts["items"] = len(ids)
+        for n in range(1, LIGHT_PEOPLE + 1):
+            counts["light_items"] += len(send_all(f"lbot{n}", N_LIGHT, f"Light {n}"))
+        timings["items_s"] = round(time.time() - t0)
+        log(f"  {counts['items']} items and {counts['light_items']} light items in {timings['items_s']} s")
+
+        # Chats: person and agent turns on a spread of the busy person's items.
+        t0 = time.time()
+        step = max(1, len(ids) // N_CHATS)
+        chats = list(enumerate(ids[::step][:N_CHATS]))
+
+        def chat(part):
+            person, agent = Client(stack, "d1"), Client(stack, "bot")
+            for k, item in part:
+                for r in range(REPLIES):
+                    if r % 2 == 0:
+                        must(person.request("POST", f"/v2/items/{item}/replies", {"text": text(40 + (r * 53) % 200, k * 31 + r)}), "person reply")
+                    else:
+                        must(agent.request("POST", f"/v2/agent/messages/{item}/replies", {"text": text(80 + (r * 71) % 400, k * 17 + r)}), "agent reply")
+                    with lock:
+                        counts["chat_entries"] += 1
+            person.close()
+            agent.close()
+        parallel(chat, chats)
+        timings["chats_s"] = round(time.time() - t0)
+        log(f"  {counts['chat_entries']} chat entries on {len(chats)} items in {timings['chats_s']} s")
+
+        # A third of the items marked seen, as people do (each a write of its own).
+        t0 = time.time()
+
+        def seen(part):
+            c = Client(stack, "d1")
+            for item in part:
+                must(c.request("POST", f"/v2/items/{item}/seen", {"request_revision": 1}), "seen")
+                with lock:
+                    counts["seen"] += 1
+            c.close()
+        parallel(seen, ids[: len(ids) // 3])
+        timings["seen_s"] = round(time.time() - t0)
+        m = proc_mem(pid)
+        log(f"  {counts['seen']} seen marks in {timings['seen_s']} s; seeding Server RSS {m['VmRSS']:.0f} MiB, peak {m['VmHWM']:.0f} MiB")
+    finally:
+        sampler.stop = True
+        stop_server(proc)
+    srv = stack["servers"]["main"]
+    size = sum(os.path.getsize(f) for f in glob.glob(f"{srv['state_dir']}/relay.sqlite3*"))
+    timings["seed_s"] = round(time.time() - t)
+    store = {**counts, "devices": len(DEVICE_IDS), "agents": len(AGENTS), "store_mib": round(size / 1048576, 1),
+             "scale": a.scale, "seeding_peak_mib": round(m["VmHWM"]), "timings": timings}
+    log(f"seed done in {timings['seed_s']} s: {store}")
+    return stack, store
+
+
+# ---------------------------------------------------------------- the burst
+def burst(stack, records):
+    """Every device catches up at once: a full sync from its cursor, the streaming feed from its cursor, the
+    inbox, /me and settings; the busy person's devices write; every agent catches up through the Agent."""
+    srv = stack["servers"]["main"]
+    seq = [0]
+    lock = threading.Lock()
+
+    def record(kind, who, status, size, elapsed, extra=""):
+        with lock:
+            records.append({"kind": kind, "who": who, "status": status, "bytes": size, "ms": round(elapsed * 1000), "extra": extra})
+
+    def full_sync(who):
+        c = Client(stack, who)
+        cursor, pages, total, t0 = BASE[who], 0, 0, time.monotonic()
+        while True:
+            status, raw = c.request("GET", f"/v2/changes?after={cursor}")
+            pages += 1
+            total += len(raw)
+            if status != 200:
+                record("full_sync", who, status, total, time.monotonic() - t0, raw[:120].decode("utf-8", "replace"))
+                break
+            page = json.loads(raw)
+            cursor = page["rev"]
+            if not page["more"]:
+                record("full_sync", who, 200, total, time.monotonic() - t0, f"pages={pages}")
+                break
+        c.close()
+
+    def sse(who):
+        c = Client(stack, who)
+        c.connect(timeout=SSE_SECONDS + 40)
+        t0, total, status, timer = time.monotonic(), 0, None, None
+        try:
+            c.conn.request("GET", f"/v2/changes?after={BASE[who]}",
+                           headers={"accept": "text/event-stream", "harklight-api-version": API_VERSION})
+            sock = c.conn.sock
+            timer = threading.Timer(SSE_SECONDS, lambda: sock.shutdown(socket.SHUT_RDWR))
+            timer.start()
+            r = c.conn.getresponse()
+            status = r.status
+            while True:
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+        except Exception as e:  # noqa: BLE001 - the deadline closes the socket under the reader
+            record("sse", who, status or 0, total, time.monotonic() - t0, f"end={type(e).__name__}")
+        else:
+            record("sse", who, status, total, time.monotonic() - t0)
+        finally:
+            if timer:
+                timer.cancel()
+            c.close()
+
+    def reads(who):
+        c = Client(stack, who)
+        for path in ("/v2/me", "/v2/inbox", "/v2/settings"):
+            t0 = time.monotonic()
+            status, raw = c.request("GET", path)
+            record("read " + path, who, status, len(raw), time.monotonic() - t0)
+        c.close()
+
+    def writes(who):
+        # What an app does when it comes back: it acknowledges items and answers in a chat.
+        c = Client(stack, who)
+        status, raw = c.request("GET", "/v2/inbox")
+        items = json.loads(raw).get("items", []) if status == 200 else []
+        for j in range(WRITES):
+            if not items:
+                record("write", who, status, 0, 0, "no inbox to write to")
+                break
+            with lock:
+                seq[0] += 1
+                n = seq[0]
+            item = items[(n * 7) % len(items)]
+            t0 = time.monotonic()
+            if j % 3 == 2:
+                path, body, kind = f"/v2/items/{item['item_id']}/replies", {"text": text(80, n)}, "write reply"
+            else:
+                path, body, kind = f"/v2/items/{item['item_id']}/acknowledge", {}, "write acknowledge"
+            status, raw = c.request("POST", path, body)
+            record(kind, who, status, len(raw), time.monotonic() - t0, raw[:100].decode("utf-8", "replace") if status != 200 else "")
+        c.close()
+
+    def agent_feed(who):
+        person = next(p for p in srv["people"].values() if who in p["identities"])
+        env = {**CLEAN_ENV, "HOME": f"{ROOT}/home", **person["identities"][who]["env"]}
+        for argv in ([a.agent, "read", "--all-sessions", "--after", str(BASE[who])], [a.agent, "messages"]):
+            t0 = time.monotonic()
+            proc = subprocess.run(argv, capture_output=True, env=env, stdin=subprocess.DEVNULL)
+            record("agent " + argv[1], who, 200 if proc.returncode == 0 else -proc.returncode, len(proc.stdout),
+                   time.monotonic() - t0, proc.stderr[-200:].decode("utf-8", "replace") if proc.returncode else "")
+
+    jobs = []
+    for d in D + LD:
+        jobs += [(full_sync, d), (sse, d), (reads, d)] + ([(writes, d)] if d in D else [])
+    jobs += [(agent_feed, x) for x in AGENTS]
+    barrier = threading.Barrier(len(jobs))
+
+    def run(fn, who):
+        barrier.wait()
+        try:
+            fn(who)
+        except Exception as e:  # noqa: BLE001
+            record(fn.__name__, who, -1, 0, 0, f"error={type(e).__name__}:{e}")
+
+    threads = [threading.Thread(target=run, args=j) for j in jobs]
+    t0 = time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return time.monotonic() - t0
+
+
+def tally(records):
+    syncs = [r for r in records if r["kind"] == "full_sync"]
+    writes = [r for r in records if r["kind"].startswith("write")]
+    agents = [r for r in records if r["kind"].startswith("agent")]
+    return {"full_syncs_ok": f"{sum(r['status'] == 200 for r in syncs)}/{len(D + LD)}",
+            "largest_sync_bytes": max((r["bytes"] for r in syncs if r["status"] == 200), default=0),
+            "keyed_writes_ok": f"{sum(r['status'] == 200 for r in writes)}/{DEVICES * WRITES}",
+            "agent_reads_ok": f"{sum(r['status'] == 200 for r in agents)}/{len(AGENTS) * 2}",
+            "other_failures": sorted({f"{r['kind']}:{r['status']}" for r in records
+                                      if r["status"] != 200 and r["kind"] != "sse" and r not in syncs + writes + agents})}
+
+
+def complete(t):
+    """The burst ran as described: every full sync and every keyed write was answered 200."""
+    ok = lambda s: s.split("/")[0] == s.split("/")[1]
+    return ok(t["full_syncs_ok"]) and ok(t["keyed_writes_ok"])
+
+
+def measure(stack):
+    run_dir = f"{a.out}/measure"
+    proc, pid, sampler, boot_s = start_server(stack, run_dir)
+    bursts, requests = [], {}
+    try:
+        m = proc_mem(pid)
+        boot = {"seconds_to_listen": round(boot_s, 2), "rss_mib": round(m["VmRSS"]), "peak_mib": round(m["VmHWM"])}
+        log(f"listening after {boot_s:.1f} s: RSS {m['VmRSS']:.0f} MiB, peak so far {m['VmHWM']:.0f} MiB")
+        for n in range(WARM_BURSTS + 1):
+            name = "restart_burst" if n == 0 else f"warm_burst_{n}"
+            rest = anon = None
+            if n:
+                sampler.phase = f"rest_{n}"
+                time.sleep(REST_S)
+                m = proc_mem(pid)
+                rest, anon = m["VmRSS"], m["RssAnon"]
+                clear_hwm(pid)
+            sampler.phase = name
+            records = []
+            cpu0 = proc_cpu(pid)
+            took = burst(stack, records)
+            time.sleep(2)
+            if proc.poll() is not None:
+                raise RuntimeError(f"the Server stopped during {name}; see {run_dir}/server.log")
+            m = proc_mem(pid)
+            b = {"scenario": name, "judged": bool(n), "seconds": round(took, 2), "cpu_s": round(proc_cpu(pid) - cpu0, 2),
+                 "rest_mib": rest and round(rest), "rest_anon_mib": anon and round(anon), "peak_mib": round(m["VmHWM"]),
+                 "growth_mib": rest and round(m["VmHWM"] - rest), "after_mib": round(m["VmRSS"]),
+                 "sampled_peak_mib": round(sampler.peak.get(name, 0)), **tally(records)}
+            bursts.append(b)
+            requests[name] = records
+            log(f"{name} {took:.1f} s: rest {b['rest_mib']} MiB -> peak {b['peak_mib']} MiB"
+                f" (growth {b['growth_mib']}), now {b['after_mib']} MiB, CPU {b['cpu_s']} s,"
+                f" syncs {b['full_syncs_ok']}, writes {b['keyed_writes_ok']}, agents {b['agent_reads_ok']}")
+        sampler.phase = "rest_end"
+        time.sleep(REST_S)
+        end = round(proc_mem(pid)["VmRSS"])
+        log(f"at rest {REST_S} s after the last burst: {end} MiB")
+    finally:
+        sampler.stop = True
+        stop_server(proc)
+    with open(f"{a.out}/requests.json", "w") as f:
+        json.dump(requests, f, indent=1)
+    return boot, bursts, end
+
+
+# ---------------------------------------------------------------- report
+def summary(res, row, growth):
+    v = res.doc["versions"]
+    lines = [f"## Server growth: {row['status'].upper()}", "",
+             f"Server {v.get('server')} under a reconnect burst with {DEVICES * WRITES} keyed app writes, on a store of "
+             f"{growth.get('store', {}).get('items', '?')} + {growth.get('store', {}).get('light_items', '?')} items and "
+             f"{growth.get('store', {}).get('chat_entries', '?')} chat entries (Agent {v.get('agent')}). "
+             f"Bound: each warm burst may grow the Server by at most **{BOUND_MIB} MiB** over its resting memory.", ""]
+    if growth.get("bursts"):
+        lines += ["| Burst | Rest MiB | Peak MiB | Growth MiB | CPU s | Seconds | Full syncs | Keyed writes | Agent reads |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for b in growth["bursts"]:
+            g = "–" if b["growth_mib"] is None else (f"**{b['growth_mib']}**" if b["growth_mib"] > BOUND_MIB else str(b["growth_mib"]))
+            lines.append(f"| {b['scenario']}{'' if b['judged'] else ' (includes start-up, not judged)'} | "
+                         f"{b['rest_mib'] or '–'} | {b['peak_mib']} | {g} | {b['cpu_s']} | {b['seconds']} | "
+                         f"{b['full_syncs_ok']} | {b['keyed_writes_ok']} | {b['agent_reads_ok']} |")
+        lines.append("")
+    lines += [row["detail"], ""]
+    with open(f"{a.out}/summary.md", "w") as f:
+        f.write("\n".join(lines))
+
+
+def main():
+    global STACK
+    versions = {"server": a.server_tag or "unknown", "agent": a.agent_tag or "unknown"}
+    try:
+        versions["agent"] = a.agent_tag or sh([a.agent, "--version"]).split()[-1]
+    except Exception:  # noqa: BLE001 - only a label
+        pass
+    sha = hashlib.sha256(open(a.server_package, "rb").read()).hexdigest()
+    res = c2.Result(a, "server-growth", versions, {"main": {"version": versions["server"], "package_sha256": sha,
+                                                            "source_commit": None}}, [c2.row(SG01, ["feed"])])
+    row, growth, t0 = res.doc["operations"][0], {"bound_mib": BOUND_MIB}, time.time()
+    res.doc["growth"] = growth
+    try:
+        # The package's own stack fixture, as the Server under test ships it.
+        tmp = f"{WORK}/fixture"
+        os.makedirs(tmp)
+        sh(["tar", "-xzf", a.server_package, "-C", tmp, "--wildcards", "*/fixtures/e2e-stack/*"])
+        STACK = glob.glob(f"{tmp}/*/fixtures/e2e-stack/stack")[0]
+        stack, growth["store"] = seed()
+        srv = stack["servers"]["main"]
+        res.doc["servers"]["main"].update(version=srv.get("version"), source_commit=srv.get("source_commit"))
+        versions["server"] = a.server_tag or srv.get("version")
+        growth["boot"], growth["bursts"], growth["rest_end_mib"] = measure(stack)
+        warm = [b for b in growth["bursts"] if b["judged"]]
+        worst = max(warm, key=lambda b: b["growth_mib"])
+        growth["max_growth_mib"], growth["max_peak_mib"] = worst["growth_mib"], max(b["peak_mib"] for b in growth["bursts"])
+        numbers = ", ".join(f"{b['rest_mib']} -> {b['peak_mib']} MiB (+{b['growth_mib']})" for b in warm)
+        incomplete = [b["scenario"] for b in growth["bursts"] if not complete(b)]
+        row["checks"] = [{"pass": b["growth_mib"] <= BOUND_MIB,
+                          "detail": f"{b['scenario']}: grew {b['growth_mib']} MiB over {b['rest_mib']} MiB at rest (bound {BOUND_MIB})"}
+                         for b in warm]
+        row["checks"] += [{"pass": complete(b), "detail": f"{b['scenario']}: full syncs {b['full_syncs_ok']}, keyed writes {b['keyed_writes_ok']}"}
+                          for b in growth["bursts"]]
+        if incomplete:
+            row["status"] = "fail"
+            row["detail"] = (f"The burst did not run as described in {', '.join(incomplete)} (a full sync or a keyed write "
+                             f"was not answered 200), so its memory says nothing; see requests.json. Warm bursts: {numbers}.")
+        elif worst["growth_mib"] > BOUND_MIB:
+            row["status"] = "fail"
+            row["detail"] = (f"FAIL: {worst['scenario']} grew the Server by {worst['growth_mib']} MiB over rest, above the "
+                             f"{BOUND_MIB} MiB bound. Warm bursts (rest -> peak): {numbers}. Highest peak {growth['max_peak_mib']} MiB.")
+        else:
+            row["status"] = "pass"
+            row["detail"] = (f"PASS: the largest warm-burst growth was {worst['growth_mib']} MiB, within the {BOUND_MIB} MiB "
+                             f"bound. Warm bursts (rest -> peak): {numbers}. Highest peak {growth['max_peak_mib']} MiB.")
+        if a.scale != 1:
+            row["detail"] += f" The store was scaled by {a.scale}: the bound is set for the full-sized store."
+    except Exception as e:  # noqa: BLE001
+        row["status"], row["detail"] = "fail", f"The check did not finish: {type(e).__name__}: {e}"[:2000]
+        log(traceback.format_exc())
+    finally:
+        row["duration_ms"] = round((time.time() - t0) * 1000)
+        row["evidence"] = "."
+        for name in ("fixture.log",):
+            if os.path.exists(f"{ROOT}/{name}"):
+                shutil.copy(f"{ROOT}/{name}", f"{a.out}/{name}")
+        if STACK and os.path.exists(f"{ROOT}/stack.json"):
+            subprocess.run([sys.executable, "-I", STACK, "down", "--root", ROOT], env=CLEAN_ENV, capture_output=True)
+        shutil.rmtree(WORK, ignore_errors=True)
+    res.set_rows([row])
+    code = res.finish()
+    summary(res, row, growth)
+    log(row["detail"])
+    return code
+
+
+STACK = None
+sys.exit(main())
