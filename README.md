@@ -271,7 +271,11 @@ a read position moved back and the second person's late shared reply. The change
 feed resumes from before those writes, and after another restart nothing must
 differ. Then the second person's account is deleted and the Server restarts once
 more. Entries, read positions, unread counts, reply rows, order and feed changes
-must be identical with parking off and on. Both are saved as
+must be identical with parking off and on. The person attaches a file to one
+chat, and the agent attaches a file and sends a reply too large to keep inline
+(about 2.7 MB) on another. After every restart each file is downloaded and its
+sha256 checked, and the large reply is read back whole. Each pass ends with a
+start with parking off, after one with it on. Both passes are saved as
 `chat-parking.json`. Nothing outside the Server shows whether a chat is parked,
 so the row relies on the parking rules and the first look a second after start.
 

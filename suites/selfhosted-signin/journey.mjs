@@ -700,8 +700,8 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       assert.equal(answer.status, 200, `send ${label}: ${answer.status} ${JSON.stringify(answer.body)}`);
       sent[label] = { id: answer.body.message.item_id, shared: !!recipients };
     };
-    const agentReply = async (label, n) => {
-      const answer = await agent.request('POST', `/v2/agent/messages/${sent[label].id}/replies`, { text: `${label} reply ${n}` },
+    const agentReply = async (label, n, extra = {}) => {
+      const answer = await agent.request('POST', `/v2/agent/messages/${sent[label].id}/replies`, { text: `${label} reply ${n}`, ...extra },
         sent[label].shared ? { 'harklight-features': 'shared_messages' } : {});
       assert.equal(answer.status, 200, `agent reply ${label} ${n}: ${answer.status} ${JSON.stringify(answer.body)}`);
     };
@@ -732,8 +732,18 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       for (const [label, item] of Object.entries(byLabel).sort()) {
         const all = await entries(item.item_id, via);
         const index = id => (id == null ? null : all.findIndex(e => e.entry_id === id));
+        const shown = text => (text == null ? null : text.length > 10000 ? `${text.length} chars sha256 ${createHash('sha256').update(text).digest('hex')}` : plain(text));
+        const files = [];
+        for (const e of all) for (const file of e.files ?? []) {
+          if (via === 'app') {
+            const got = await app.request.fetch(`${origin}/v2/files/${file.file_id}`, { headers: { authorization: `Bearer ${bearer}`, 'harklight-features': 'shared_messages' } });
+            assert.equal(got.status(), 200, `${label}: download ${file.name}`);
+            assert.equal(createHash('sha256').update(await got.body()).digest('hex'), file.sha256, `${label}: ${file.name} bytes`);
+          }
+          files.push([file.name, file.size, file.sha256]);
+        }
         chats[label] = {
-          entries: all.map(e => [e.author, e.kind, e.text ? plain(e.text) : null, e.state ?? null, e.priority?.level ?? null]),
+          entries: all.map(e => [e.author, e.kind, shown(e.text), e.state ?? null, e.priority?.level ?? null]), files,
           unread: item.chat?.unread_replies ?? 0, read_position: index(item.chat?.read_position), newest: index(item.chat?.last_origin_reply),
           reply_group: item.chat?.reply_group ?? null, reply_level: item.chat?.reply_priority?.level ?? null,
           closed: item.chat?.closed ?? false, terminal: item.terminal?.state ?? null, section: item.rank?.section ?? null };
@@ -745,7 +755,19 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // Closed and fully read: X, Y, Z and the shared S, for both people. K keeps an unread reply.
     for (const label of ['X', 'Y', 'Z', 'K']) await send(label);
     await send('S', { kind: 'people', people: [owner, member] });
-    for (const label of ['X', 'Y', 'Z', 'K', 'S']) { await agentReply(label, 1); await agentReply(label, 2); }
+    // Stored files and large content on chats that park: the person's file on X, the agent's file and a
+    // reply too large to keep inline on Z.
+    const upload = await agent.upload(Buffer.from(`agent attachment ${'z'.repeat(5000)}`), 'agent-notes.txt');
+    assert.equal(upload.status, 201, `agent upload: ${upload.status} ${JSON.stringify(upload.body)}`);
+    for (const label of ['X', 'Y', 'K', 'S']) { await agentReply(label, 1); await agentReply(label, 2); }
+    await agentReply('Z', 1, { file_ids: [upload.body.file_id] });
+    await agentReply('Z', 2, { text: `Z reply 2 ${'large '.repeat(450000)}` });
+    const personFile = await app.request.fetch(`${origin}/v2/files`, { method: 'POST', data: Buffer.from(`person attachment ${'x'.repeat(5000)}`),
+      headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/octet-stream', 'idempotency-key': randomUUID(),
+        'content-disposition': "attachment; filename*=UTF-8''person-notes.txt" } });
+    assert.equal(personFile.status(), 201, `person upload: ${personFile.status()} ${await personFile.text()}`);
+    const xItem = (await items()).byLabel.X;
+    await ok('POST', `/v2/items/${xItem.item_id}/replies`, { text: 'A file for X', file_ids: [(await personFile.json()).file_id] });
     for (const label of ['X', 'Y', 'Z', 'S']) await readThrough(label, 2);
     await readThrough('K', 1);
     await readThrough('S', 2, 'member');
@@ -796,6 +818,9 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     result.deleted = await view();
     await restart(env);
     assert.deepEqual(await view(), result.deleted, 'after deleting the member and a restart the chats differ');
+    // A start with parking off after one with it on.
+    await restart(base);
+    assert.deepEqual(await view(), result.deleted, 'a start with parking off after one with it on changed the chats');
     assert.equal(server.exitCode, null);
     await app.close();
     await memberPage.context().close();
@@ -803,7 +828,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
   }
 
   const entry = setupRows.length;
-  await scenario('SH-09 With closed chats parked, reads, a late person or agent reply, a repeated answer, a read position moved back, the change feed, restarts and deleting an account give the same chats as with parking off', async () => {
+  await scenario('SH-09 With closed chats parked, and skipped at start, reads, stored files and large content, a late person or agent reply, a repeated answer, a read position moved back, the change feed, restarts and deleting an account give the same chats as with parking off', async () => {
     const off = await once(false);
     const on = await once(true);
     writeFileSync(join(out, 'chat-parking.json'), JSON.stringify({ off, on }, null, 2));
@@ -811,7 +836,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     assert.deepEqual(on, off, 'parking changed what a person sees');
     return 'Five answered chats (three fully read, one with an unread reply, one shared with a second person) went through the same steps with parking off and on: ' +
       'reads after the first park, a late person reply, an agent reply, a repeated answer refused as ' + JSON.stringify(off.answer_again) +
-      ', a read position moved back, the member\'s late shared reply, the change feed from before the writes, two restarts and deleting the second person. ' +
+      ', a read position moved back, the member\'s late shared reply, the change feed from before the writes, two restarts, deleting the second person, a restart and then a start with parking off. Files on parked chats downloaded intact after every restart, and a 2.7 MB agent reply read back whole. ' +
       'Both gave identical entries, read positions, unread counts, reply rows, order and feed changes.';
   }, ['chat', 'inbox', 'shared-groups', 'enroll']);
 }
@@ -1028,6 +1053,13 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
     const answer = await call({ port: devicePort, path, method, key: readFileSync(key), cert: readFileSync(cert),
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
         ...(method === 'POST' && { 'idempotency-key': randomUUID() }), ...headers } }, body);
+    return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null };
+  };
+  // Raw bytes, as a file upload is sent.
+  status.upload = async (bytes, name) => {
+    const answer = await call({ port: devicePort, path: '/v2/files', method: 'POST', key: readFileSync(key), cert: readFileSync(cert),
+      headers: { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'idempotency-key': randomUUID(),
+        'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` } }, bytes);
     return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null };
   };
   return status;
