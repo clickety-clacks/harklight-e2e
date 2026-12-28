@@ -38,7 +38,7 @@ jobs:
         id: fetch
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          SERVER_TAG: ${{ inputs.server_tag || (github.event_name == 'push' && 'v0.2.96') || 'current' }}
+          SERVER_TAG: ${{ inputs.server_tag || (github.event_name == 'push' && 'v0.2.97') || 'current' }}
           AGENT_TAG: ${{ inputs.agent_tag || 'current' }}
         run: |
           server=$(lib/fetch.sh server "$SERVER_TAG" "$RUNNER_TEMP/server")
