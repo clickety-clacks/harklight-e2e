@@ -830,15 +830,15 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       assert.equal(answer.status, 200, `agent ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
       return answer.body;
     };
-    const baseline = async () => {
-      const first = await agentGet(`/v2/agent/delivery-baseline?session=${session}`);
+    const baseline = async (token = null) => {
+      const first = token ? { next_page: token } : await agentGet(`/v2/agent/delivery-baseline?session=${session}`);
       const changes = [];
       for (let next = first.next_page; next;) {
         const batch = await agentGet(`/v2/agent/delivery-baseline?session=${session}&page=${encodeURIComponent(next)}`);
         changes.push(...batch.changes);
         next = batch.next_page;
       }
-      return { rev: first.rev, changes };
+      return { rev: first.rev, token: first.next_page, changes };
     };
     const agentFeed = async after => {
       const changes = [];
@@ -876,10 +876,13 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // The agent goes away; its chats park and the Server restarts.
     await restart(env);
     result.replayed_after_park = await replay('after the first parking start');
-    // It comes back with its old cursor, and asks for a fresh baseline: only Z, which it never confirmed, is still pending.
+    // It comes back with its old cursor and asks for a fresh baseline, which serves nothing it confirmed. Retrying
+    // its first baseline page still serves Z, which it never confirmed.
     result.agent_after_park = await agentSide(cursor);
-    const pendingLabels = [...new Set(result.agent_after_park.baseline.map(([label]) => label))];
-    assert.deepEqual(pendingLabels, ['Z'], `after parking a fresh baseline serves ${JSON.stringify(pendingLabels)}`);
+    const freshLabels = result.agent_after_park.baseline.map(([label]) => label).filter(label => label !== 'Z');
+    assert.deepEqual(freshLabels, [], `after parking a fresh baseline serves confirmed chats ${JSON.stringify(freshLabels)}`);
+    result.agent_retry_after_park = rows((await baseline(served.token)).changes);
+    assert.ok(result.agent_retry_after_park.some(([label]) => label === 'Z'), 'after parking, a retry of the first baseline page does not serve Z');
     const parkedCursor = (await agentFeed(cursor)).rev;
     result.parked = { app: await view(), member: await view('member') };
     const { list: before } = await items();

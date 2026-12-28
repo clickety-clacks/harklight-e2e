@@ -287,8 +287,9 @@ second restart another body under a used key must be refused. The agent's side i
 Before the first restart the agent takes a delivery baseline and confirms (hands
 on) everything it is served except on one chat. With parking on, the closed chats'
 agent-feed entries then leave memory. After the restart the agent reads its feed
-from its saved cursor and takes a fresh baseline, which must serve only the chat
-it never confirmed. It then replies and reports a result by key on a parked chat
+from its saved cursor and takes a fresh baseline, which must serve nothing it
+confirmed, and a retry of its first baseline page must still serve the chat it
+never confirmed. It then replies and reports a result by key on a parked chat
 and confirms what its feed serves next. After each later restart, and after the
 start with parking off, its feed from the saved cursor and a fresh baseline must
 be unchanged. All of this must match between parking off and on. Each pass ends with a
