@@ -824,6 +824,15 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     const x = (await items()).byLabel.X;
     await ok('POST', `/v2/items/${x.item_id}/replies`, { text: 'A late word on X' });
     await agentReply('Y', 3);
+    // Large content added late to a parked chat that had none.
+    const lateLarge = `X reply 3 ${'late large '.repeat(250000)}`;
+    await agentReply('X', 3, { text: lateLarge });
+    const wholeOnX = async stage => {
+      const text = (await entries((await items()).byLabel.X.item_id)).find(e => e.text?.startsWith('X reply 3'))?.text;
+      assert.equal(text?.length, lateLarge.length, `${stage}: X's late large reply length`);
+      assert.ok(text === lateLarge, `${stage}: X's late large reply differs`);
+    };
+    await wholeOnX('after writing it');
     const again = await answer('X');
     result.answer_again = [again.status, again.body?.error ?? null];
     await readThrough('Z', 1);
@@ -869,6 +878,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       assert.ok(response.status() < 400, `${operation} the member: ${response.status()}`);
     }
     assert.equal((await asMember('GET', '/v2/me')).status, 401, 'the deleted member is signed out');
+    await wholeOnX('after a restart');
     result.deleted = await view();
     await restart(env);
     assert.deepEqual(await view(), result.deleted, 'after deleting the member and a restart the chats differ');
@@ -876,6 +886,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // A start with parking off after one with it on.
     await restart(base);
     assert.deepEqual(await view(), result.deleted, 'a start with parking off after one with it on changed the chats');
+    await wholeOnX('after a start with parking off');
     assert.equal(server.exitCode, null);
     await app.close();
     await memberPage.context().close();

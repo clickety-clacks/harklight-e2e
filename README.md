@@ -274,7 +274,10 @@ more. Entries, read positions, unread counts, reply rows, order and feed changes
 must be identical with parking off and on. The person attaches a file to one
 chat, and the agent attaches a file and sends a reply too large to keep inline
 (about 2.7 MB) on another. After every restart each file is downloaded and its
-sha256 checked, and the large reply is read back whole. Before the first restart
+sha256 checked, and the large reply is read back whole. Among the late writes, the
+agent also sends a reply too large to keep inline to a parked chat that had none,
+and it must read back whole after it is written, after a restart and after the start
+with parking off. Before the first restart
 the pass also makes keyed writes: an acknowledge, a reply, an answer, the alerts
 setting, a shared chat reply and answer, a group, an agent reply and the second
 person's reply. Parking also moves write receipts out of memory. After the first
