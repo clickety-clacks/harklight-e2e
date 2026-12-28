@@ -1,0 +1,71 @@
+name: Server growth
+
+# The Server's memory growth under a reconnect burst with keyed app writes on a production-sized store
+# (suites/server-growth). Fails when a warm burst grows the Server by more than the suite's bound.
+on:
+  schedule:
+    - cron: "17 10 * * *"
+  workflow_dispatch:
+    inputs:
+      server_tag:
+        description: Server release or pre-release tag (for example v0.2.97), or current or previous
+        default: current
+        type: string
+      agent_tag:
+        description: Agent release tag, or current or previous
+        default: current
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harklight-e2e-server-growth
+  cancel-in-progress: false
+
+jobs:
+  growth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch the Server and the Agent
+        id: fetch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SERVER_TAG: ${{ inputs.server_tag || 'current' }}
+          AGENT_TAG: ${{ inputs.agent_tag || 'current' }}
+        run: |
+          server=$(lib/fetch.sh server "$SERVER_TAG" "$RUNNER_TEMP/server")
+          agent=$(lib/fetch.sh agent "$AGENT_TAG" "$RUNNER_TEMP/agent")
+          tar -xzf "$(jq -r .file <<< "$agent")" -C "$RUNNER_TEMP/agent"
+          binary=$(find "$RUNNER_TEMP/agent" -type f -name harklight-agent -perm -100 | head -1)
+          test -x "$binary"
+          {
+            echo "server_file=$(jq -r .file <<< "$server")"
+            echo "server_tag=$(jq -r .tag <<< "$server")"
+            echo "agent_tag=$(jq -r .tag <<< "$agent")"
+            echo "agent=$binary"
+          } >> "$GITHUB_OUTPUT"
+          nproc; free -m
+      - name: Seed the store, run the bursts and judge the growth
+        env:
+          SERVER_FILE: ${{ steps.fetch.outputs.server_file }}
+          SERVER_TAG: ${{ steps.fetch.outputs.server_tag }}
+          AGENT: ${{ steps.fetch.outputs.agent }}
+          AGENT_TAG: ${{ steps.fetch.outputs.agent_tag }}
+        run: |
+          suites/server-growth/run --server-package "$SERVER_FILE" --server-tag "$SERVER_TAG" \
+            --agent "$AGENT" --agent-tag "$AGENT_TAG" --out growth
+      - name: Summary
+        if: always()
+        run: |
+          if [[ -f growth/summary.md ]]; then cat growth/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          retention-days: 5
+          name: server-growth
+          path: growth/

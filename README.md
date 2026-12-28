@@ -102,7 +102,7 @@ workflow and JSON contract changes select `suite:progress-steps`, exercising PS-
 the existing stack, leg and report path. Tuple resolution changes also select `suite:tightbeam`
 and `suite:people-relay` to exercise external adapter source selection. Mac build helper
 changes select `suite:app-lib`.
-Documentation and the separate performance workflow select nothing. This selection is
+Documentation, the separate performance workflow and the Server growth check (below) select nothing. This selection is
 in [`lib/watch-selection.mjs`](lib/watch-selection.mjs); it never requests a full release matrix.
 
 Background dispatches pin `harness_ref` to the compared harness commit. Every harness
@@ -268,3 +268,69 @@ npx playwright install --with-deps chromium
 mkdir -p /tmp/owner-journey-result
 node journey.mjs /absolute/path/to/harklight-server-package.tar.gz /tmp/owner-journey-result
 ```
+
+## Server memory growth (nightly)
+
+[`server-growth.yml`](.github/workflows/server-growth.yml) runs
+[`suites/server-growth/run`](suites/server-growth/run) every night against the current Server and
+Agent releases, and on dispatch against any released Server (`server_tag`, for example `v0.2.96`)
+and Agent (`agent_tag`). It catches a Server whose memory balloons when every client reconnects at
+once and the apps write, which a small store does not show: Server v0.2.96 copied its whole
+in-memory state into a worker for every app write that carried an Idempotency-Key, and v0.2.97
+fixed it. It is not an e2e leg: the e2e workflows and the hourly watcher do not run it.
+
+It downloads the Server and the Agent with `lib/fetch.sh` (checked against each release's
+`SHA256SUMS`), brings up the Server with the stack fixture that package ships, and enrols every
+device and agent for real.
+
+**The store** is synthetic but shaped like a busy production account, and is written through the
+API by the Server under test with sign-in on (so the cursors the devices hold stay valid):
+
+| | |
+|---|---|
+| Busy person | 1,040 items from one agent (bodies around 160 bytes), 250 of them with a chat of 30 entries (7,500 entries, person and agent turns), a third of the items marked seen, 6 devices |
+| Four light people | 70 items each, one device and one agent each |
+
+Seeding takes a quarter of an hour or so; the run takes well under an hour.
+
+**The burst.** Ten devices and five agents reconnect at the same moment. Each device runs a full
+sync of the change feed from its cursor (up to about 4.5 MB), opens the streaming feed and reads its
+inbox, profile and settings. Each of the busy person's six devices also sends three writes with an
+Idempotency-Key, two acknowledges and a reply: 18 keyed writes. Each agent catches up with the
+released Agent (`read --all-sessions` from its cursor, then `messages`). The keyed writes are what
+matters: the same burst without them does not show the v0.2.96 growth.
+
+One burst runs the moment the restarted Server listens; it is recorded but not judged, because
+start-up has its own peak (about 100 MiB above rest). Then three **warm bursts** run on the same
+Server, each after 20 seconds at rest.
+
+**What is measured.** The Server's `beam.smp` process (the one whose environment names the
+stack's Server folder) is read from `/proc` every 20 ms: resident memory, anonymous memory, the
+kernel's peak and CPU time (`measure/rss.tsv`). Before each warm burst the resident memory at rest is
+recorded and the kernel's peak is reset (`5` written to `/proc/<pid>/clear_refs`); after it the peak
+is read. Per burst: **rest**, **peak**, **growth** = peak - rest, CPU seconds and duration.
+
+**The bound.** The check fails when any warm burst grows the Server by more than **300 MiB**
+over its rest. That is its only limit; the highest absolute peak is reported as data. It also
+fails, without judging memory, if a full sync or a keyed write in a burst was not answered 200,
+since the burst then did not happen. For reference, on this store in a one-CPU guest Server v0.2.96
+grew 527 to 625 MiB in warm bursts, and v0.2.97 and v0.2.98 60 to 170 MiB.
+
+**Reading a run.** The run's summary page shows a table of the bursts (rest, peak, growth, CPU
+seconds, and how many syncs, writes and agent reads were answered) and PASS or FAIL. The
+`server-growth` artifact holds `result.json` (C2 shape; the numbers are under `growth`),
+`summary.md`, `requests.json` (every request of every burst with its status, size and time),
+`measure/rss.tsv` and `seed/rss.tsv` (the memory samples), the Server logs and the fixture log.
+A scheduled run that fails shows as a failed workflow run.
+
+To run it by hand on Linux (Python 3.12, `openssl`):
+
+```sh
+lib/fetch.sh server v0.2.97 /tmp/sg && lib/fetch.sh agent current /tmp/sg
+tar -xzf /tmp/sg/harklight-agent-*.tar.gz -C /tmp/sg
+suites/server-growth/run --server-package /tmp/sg/harklight-server-0.2.97-linux-x86_64.tar.gz \
+  --agent /tmp/sg/harklight-agent-*/harklight-agent --out /tmp/sg/out
+```
+
+`--scale 0.05` writes a twentieth of the store, to try the suite out quickly; the bound is set for
+the full store.
