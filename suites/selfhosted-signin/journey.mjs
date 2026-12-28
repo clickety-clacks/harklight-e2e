@@ -821,7 +821,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     const labelOf = id => Object.entries(sent).find(([, s]) => s.id === id)?.[0] ?? null;
     const scrub = value => (Array.isArray(value) ? value.map(scrub)
       : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value)
-        .filter(([k]) => !/(_id|_ids|_ms|^rev|^position|^token|^next_page|^continuation)$/.test(k)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, scrub(v)]))
+        .filter(([k]) => !/(_id|_ids|_ms|^rev|^position|^token|^next_page|^continuation|^created_at|^session|^thread|^id)$/.test(k)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, scrub(v)]))
       : typeof value === 'string' ? (value.length > 10000 ? `${value.length} chars sha256 ${createHash('sha256').update(value).digest('hex')}` : plain(value))
       : value);
     const rows = changes => changes.filter(c => labelOf(c.data?.item_id)).map(c => [labelOf(c.data.item_id), c.kind, scrub(c.data)]);
