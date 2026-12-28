@@ -291,7 +291,7 @@ API by the Server under test with sign-in on (so the cursors the devices hold st
 | Busy person | 1,040 items from one agent (bodies around 160 bytes), 250 of them with a chat of 30 entries (7,500 entries, person and agent turns), a third of the items marked seen, 6 devices |
 | Four light people | 70 items each, one device and one agent each |
 
-Seeding takes a quarter of an hour or so; the run takes well under an hour.
+On a standard hosted runner seeding takes about 12 minutes (25 on v0.2.96) and a whole run 15 to 35 minutes.
 
 **The burst.** Ten devices and five agents reconnect at the same moment. Each device runs a full
 sync of the change feed from its cursor (up to about 4.5 MB), opens the streaming feed and reads its
@@ -313,8 +313,9 @@ is read. Per burst: **rest**, **peak**, **growth** = peak - rest, CPU seconds an
 **The bound.** The check fails when any warm burst grows the Server by more than **300 MiB**
 over its rest. That is its only limit; the highest absolute peak is reported as data. It also
 fails, without judging memory, if a full sync or a keyed write in a burst was not answered 200,
-since the burst then did not happen. For reference, on this store in a one-CPU guest Server v0.2.96
-grew 527 to 625 MiB in warm bursts, and v0.2.97 and v0.2.98 60 to 170 MiB.
+since the burst then did not happen. For reference, on a standard hosted runner Server v0.2.96 grew
+934 to 1,152 MiB in warm bursts and v0.2.97 81 to 160 MiB; in a one-CPU guest v0.2.96 grew 527 to
+625 MiB, and v0.2.97 and v0.2.98 60 to 170 MiB.
 
 **Reading a run.** The run's summary page shows a table of the bursts (rest, peak, growth, CPU
 seconds, and how many syncs, writes and agent reads were answered) and PASS or FAIL. The
