@@ -274,7 +274,13 @@ more. Entries, read positions, unread counts, reply rows, order and feed changes
 must be identical with parking off and on. The person attaches a file to one
 chat, and the agent attaches a file and sends a reply too large to keep inline
 (about 2.7 MB) on another. After every restart each file is downloaded and its
-sha256 checked, and the large reply is read back whole. Each pass ends with a
+sha256 checked, and the large reply is read back whole. Before the first restart
+the pass also makes keyed writes: an acknowledge, a reply, an answer, the alerts
+setting, a shared chat reply and answer, a group, an agent reply and the second
+person's reply. Parking also moves write receipts out of memory. After the first
+restart, after the second, and after the account deletion, each write is sent
+again with its key and must return its first result, marked replayed. After the
+second restart another body under a used key must be refused. Each pass ends with a
 start with parking off, after one with it on. Both passes are saved as
 `chat-parking.json`. Nothing outside the Server shows whether a chat is parked,
 so the row relies on the parking rules and the first look a second after start.

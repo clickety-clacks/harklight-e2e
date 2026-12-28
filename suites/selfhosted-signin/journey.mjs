@@ -675,27 +675,27 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         authorization: `Bearer ${bearer}`, 'harklight-api-version': '2026-12-12', accept: 'application/json',
         'harklight-features': 'shared_messages', ...(method !== 'GET' && { 'idempotency-key': randomUUID() }), ...headers } });
       const text = await response.text();
-      return { status: response.status(), body: text ? JSON.parse(text) : null };
+      return { status: response.status(), body: text ? JSON.parse(text) : null, replayed: response.headers()['idempotent-replayed'] === 'true', etag: response.headers().etag };
     };
     const ok = async (method, path, data, headers) => {
       const answer = await call(method, path, data, headers);
       assert.equal(answer.status, 200, `${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
       return answer.body;
     };
-    const asMember = (method, path, data) => memberPage.evaluate(async ({ method, path, data }) => {
+    const asMember = (method, path, data, key) => memberPage.evaluate(async ({ method, path, data, key }) => {
       const response = await fetch(path, { method, headers: { 'content-type': 'application/json', 'harklight-api-version': '2026-12-12',
-        'harklight-features': 'shared_messages', ...(method !== 'GET' && { 'idempotency-key': crypto.randomUUID() }) },
+        'harklight-features': 'shared_messages', ...(method !== 'GET' && { 'idempotency-key': key ?? crypto.randomUUID() }) },
         body: data === undefined ? undefined : JSON.stringify(data) });
       const text = await response.text();
-      return { status: response.status, body: text ? JSON.parse(text) : null };
-    }, { method, path, data });
+      return { status: response.status, body: text ? JSON.parse(text) : null, replayed: response.headers.get('idempotent-replayed') === 'true' };
+    }, { method, path, data, key });
 
     const session = randomUUID();
     const replyUi = { schema: 'attention-client.actions/1', actions: [{ id: 'reply', label: 'Reply', kind: 'text' }] };
     const sent = {};
-    const send = async (label, recipients) => {
+    const send = async (label, recipients, message = { message_type: 'request', answer_ui: replyUi }) => {
       const answer = await agent.request('POST', '/v2/agent/messages', { sender: 'app:e2e/parking',
-        ...(recipients ? { recipients } : { session }), message: { title: `Parked ${label} ${run}`, created_at: Date.now(), message_type: 'request', answer_ui: replyUi } },
+        ...(recipients ? { recipients } : { session }), message: { title: `Parked ${label} ${run}`, created_at: Date.now(), ...message } },
         recipients ? { 'harklight-features': 'shared_messages' } : {});
       assert.equal(answer.status, 200, `send ${label}: ${answer.status} ${JSON.stringify(answer.body)}`);
       sent[label] = { id: answer.body.message.item_id, shared: !!recipients };
@@ -771,10 +771,48 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     for (const label of ['X', 'Y', 'Z', 'S']) await readThrough(label, 2);
     await readThrough('K', 1);
     await readThrough('S', 2, 'member');
-    for (const label of ['X', 'Y', 'Z', 'K', 'S']) assert.equal((await answer(label)).status, 200, `${label} answered`);
+    for (const label of ['Y', 'Z', 'K']) assert.equal((await answer(label)).status, 200, `${label} answered`);
+
+    // Writes whose receipts park: each is sent again later with the same key and must answer as it first did,
+    // marked replayed. They are sent before the first parking start.
+    const receipts = [];
+    const keyed = async (label, via, method, path, data, headers = {}) => {
+      const key = randomUUID();
+      const send = () => via === 'agent' ? agent.request(method, path, data, { 'idempotency-key': key, ...headers })
+        : via === 'member' ? asMember(method, path, data, key) : call(method, path, data, { 'idempotency-key': key, ...headers });
+      const first = await send();
+      assert.ok(first.status < 300 && !first.replayed, `${label}: ${first.status} ${JSON.stringify(first.body)}`);
+      receipts.push({ label, via, send, first, method, path, key });
+    };
+    await send('F', undefined, { message_type: 'fyi', answer_ui: { schema: 'attention-client.actions/1',
+      actions: [{ id: 'seen', label: 'Seen', kind: 'value', value: { acknowledgment: 'seen' } }] } });
+    const before0 = (await items()).byLabel;
+    await keyed('acknowledge', 'app', 'POST', `/v2/items/${before0.F.item_id}/acknowledge`, {});
+    await keyed('reply', 'app', 'POST', `/v2/items/${before0.Y.item_id}/replies`, { text: 'A keyed note on Y' });
+    await keyed('answer', 'app', 'POST', `/v2/items/${before0.X.item_id}/answer`, { request_revision: before0.X.request_revision, comment: 'Done with X' });
+    const settings = await call('GET', '/v2/settings');
+    await keyed('alerts setting', 'app', 'PUT', '/v2/settings/alerts', { alerts: settings.body.settings.alerts === 'all' ? 'important' : 'all' }, { 'if-match': settings.etag });
+    await keyed('shared chat reply', 'app', 'POST', `/v2/items/${before0.S.item_id}/replies`, { text: 'A keyed note on S' });
+    await keyed('shared answer', 'app', 'POST', `/v2/items/${before0.S.item_id}/answer`, { request_revision: before0.S.request_revision, comment: 'Done with S' });
+    await keyed('group', 'app', 'POST', '/v2/groups', { name: `Parked group ${run}` }, { 'harklight-features': 'groups,shared_messages' });
+    await keyed('agent reply', 'agent', 'POST', `/v2/agent/messages/${sent.K.id}/replies`, { text: 'K keyed agent reply' });
+    const memberS = (await items('member')).byLabel.S;
+    await keyed('member reply', 'member', 'POST', `/v2/items/${memberS.item_id}/replies`, { text: 'A keyed note from the member' });
+    const replay = async (stage, which = receipts) => {
+      const outcome = [];
+      for (const write of which) {
+        const again = await write.send();
+        assert.equal(again.status, write.first.status, `${stage}, ${write.label} again: ${again.status} ${JSON.stringify(again.body)}`);
+        assert.equal(again.replayed, true, `${stage}, ${write.label} again: not marked replayed`);
+        assert.deepEqual(again.body, write.first.body, `${stage}, ${write.label} again: a different result`);
+        outcome.push([write.label, again.status, again.replayed]);
+      }
+      return outcome;
+    };
 
     const result = {};
     await restart(env);
+    result.replayed_after_park = await replay('after the first parking start');
     result.parked = { app: await view(), member: await view('member') };
     const { list: before } = await items();
     const continuation = before.continuation ? { 'harklight-continuation': before.continuation } : {};
@@ -808,6 +846,19 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // A restart parks what is due again and loses nothing.
     await restart(env);
     assert.deepEqual({ app: await view(), member: await view('member') }, result.written, 'after a restart the chats differ');
+    result.replayed_after_restart = await replay('after a restart that skips parked receipts');
+    // Another body under a used key is refused.
+    const conflicted = [];
+    for (const label of ['reply', 'shared chat reply', 'group', 'agent reply']) {
+      const write = receipts.find(w => w.label === label);
+      const other = write.via === 'agent'
+        ? await agent.request(write.method, write.path, { text: 'another body' }, { 'idempotency-key': write.key })
+        : await call(write.method, write.path, label === 'group' ? { name: `Other group ${run}` } : { text: 'another body' },
+          { 'idempotency-key': write.key, ...(label === 'group' && { 'harklight-features': 'groups,shared_messages' }) });
+      assert.equal(other.status, 409, `${label} with another body: ${other.status} ${JSON.stringify(other.body)}`);
+      conflicted.push([label, other.status, other.body?.error ?? null]);
+    }
+    result.conflicts = conflicted;
 
     // Deleting an account whose chats are parked.
     for (const operation of ['lock', 'delete']) {
@@ -818,6 +869,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     result.deleted = await view();
     await restart(env);
     assert.deepEqual(await view(), result.deleted, 'after deleting the member and a restart the chats differ');
+    result.replayed_after_deletion = await replay('after deleting an account with parked receipts', receipts.filter(w => w.via !== 'member'));
     // A start with parking off after one with it on.
     await restart(base);
     assert.deepEqual(await view(), result.deleted, 'a start with parking off after one with it on changed the chats');
@@ -828,7 +880,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
   }
 
   const entry = setupRows.length;
-  await scenario('SH-09 With closed chats parked, and skipped at start, reads, stored files and large content, a late person or agent reply, a repeated answer, a read position moved back, the change feed, restarts and deleting an account give the same chats as with parking off', async () => {
+  await scenario('SH-09 With closed chats and write receipts parked, and skipped at start, reads, stored files and large content, keyed writes replayed by their keys, a late person or agent reply, a repeated answer, a read position moved back, the change feed, restarts and deleting an account give the same chats as with parking off', async () => {
     const off = await once(false);
     const on = await once(true);
     writeFileSync(join(out, 'chat-parking.json'), JSON.stringify({ off, on }, null, 2));
@@ -836,7 +888,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     assert.deepEqual(on, off, 'parking changed what a person sees');
     return 'Five answered chats (three fully read, one with an unread reply, one shared with a second person) went through the same steps with parking off and on: ' +
       'reads after the first park, a late person reply, an agent reply, a repeated answer refused as ' + JSON.stringify(off.answer_again) +
-      ', a read position moved back, the member\'s late shared reply, the change feed from before the writes, two restarts, deleting the second person, a restart and then a start with parking off. Files on parked chats downloaded intact after every restart, and a 2.7 MB agent reply read back whole. ' +
+      ', a read position moved back, the member\'s late shared reply, the change feed from before the writes, two restarts, deleting the second person, a restart and then a start with parking off. Nine keyed writes (acknowledge, reply, answer, alerts setting, shared chat reply and answer, group, an agent reply by operation id, the member\'s reply) replayed marked replayed after the first parking start, after a restart and after the deletion, and other bodies under used keys were refused. Files on parked chats downloaded intact after every restart, and a 2.7 MB agent reply read back whole. ' +
       'Both gave identical entries, read positions, unread counts, reply rows, order and feed changes.';
   }, ['chat', 'inbox', 'shared-groups', 'enroll']);
 }
@@ -1033,7 +1085,7 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
     const request = https.request({ host: 'localhost', agent: false, rejectUnauthorized: false, ...options }, response => {
       let text = '';
       response.on('data', part => { text += part; });
-      response.on('end', () => done({ status: response.statusCode, text }));
+      response.on('end', () => done({ status: response.statusCode, text, headers: response.headers }));
       response.on('error', fail);
     });
     request.on('error', fail);
@@ -1053,7 +1105,7 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
     const answer = await call({ port: devicePort, path, method, key: readFileSync(key), cert: readFileSync(cert),
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
         ...(method === 'POST' && { 'idempotency-key': randomUUID() }), ...headers } }, body);
-    return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null };
+    return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null, replayed: answer.headers?.['idempotent-replayed'] === 'true' };
   };
   // Raw bytes, as a file upload is sent.
   status.upload = async (bytes, name) => {
