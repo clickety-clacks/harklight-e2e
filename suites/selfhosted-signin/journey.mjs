@@ -916,6 +916,8 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     const pUsed = await agent.request('POST', `${pPath}/file-use`, { file_id: pTurn.data.files[0].file_id, use: 'used' });
     assert.equal(pUsed.status, 200, `P file-use: ${pUsed.status} ${JSON.stringify(pUsed.body)}`);
     fileUses.push({ label: 'P', item_id: sent.P.id, entry_id: pTurn.data.entry_id, file: pTurn.data.files[0], expect: { use: 'used' } });
+    const pNow = (await agentGet(`/v2/agent/messages/${sent.P.id}/entries?limit=200`)).entries.find(e => e.entry_id === pTurn.data.entry_id);
+    writeFileSync(join(out, `file-use-p-${park}.json`), JSON.stringify({ written: pUsed.body, read: pNow }, null, 2));
     assert.equal((await answer('P')).status, 200, 'P answered');
 
     const served = await baseline();
