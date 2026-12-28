@@ -3,9 +3,6 @@ name: Server growth
 # The Server's memory growth under a reconnect burst with keyed app writes on a production-sized store
 # (suites/server-growth). Fails when a warm burst grows the Server by more than the suite's bound.
 on:
-  # TEMPORARY proof trigger: removed before review.
-  push:
-    branches: [e2e/server-growth]
   schedule:
     - cron: "17 10 * * *"
   workflow_dispatch:
@@ -38,7 +35,7 @@ jobs:
         id: fetch
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          SERVER_TAG: ${{ inputs.server_tag || (github.event_name == 'push' && 'v0.2.97') || 'current' }}
+          SERVER_TAG: ${{ inputs.server_tag || 'current' }}
           AGENT_TAG: ${{ inputs.agent_tag || 'current' }}
         run: |
           server=$(lib/fetch.sh server "$SERVER_TAG" "$RUNNER_TEMP/server")
