@@ -903,22 +903,31 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       message: { title: `Parked P ${run}`, created_at: Date.now(), message_type: 'request', answer_ui: replyUi } });
     assert.equal(pSent.status, 200, `send P: ${pSent.status} ${JSON.stringify(pSent.body)}`);
     sent.P = { id: pSent.body.message.item_id, shared: false };
-    const pUpload = await app.request.fetch(`${origin}/v2/files`, { method: 'POST', data: Buffer.from(`file for P ${'p'.repeat(3000)}`),
-      headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/octet-stream', 'idempotency-key': randomUUID(),
-        'content-disposition': "attachment; filename*=UTF-8''p-notes.txt" } });
-    assert.equal(pUpload.status(), 201, `P upload: ${pUpload.status()}`);
-    await ok('POST', `/v2/items/${sent.P.id}/replies`, { text: 'A file for P', file_ids: [(await pUpload.json()).file_id] });
+    // Two files on P's turn: the agent reports one as used only and the other as transferred only.
+    const pFiles = [];
+    for (const name of ['p-notes.txt', 'p-copy.txt']) {
+      const upload = await app.request.fetch(`${origin}/v2/files`, { method: 'POST', data: Buffer.from(`${name} for P ${'p'.repeat(3000)}`),
+        headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/octet-stream', 'idempotency-key': randomUUID(),
+          'content-disposition': `attachment; filename*=UTF-8''${name}` } });
+      assert.equal(upload.status(), 201, `P upload ${name}: ${upload.status()}`);
+      pFiles.push((await upload.json()).file_id);
+    }
+    await ok('POST', `/v2/items/${sent.P.id}/replies`, { text: 'Files for P', file_ids: pFiles });
     const pTurn = (await agentFeed(0, pSession)).changes.find(c => c.kind === 'entry' && c.data.item_id === sent.P.id && c.data.author === 'person');
-    assert.ok(pTurn?.data.files?.length, 'the agent feed serves P\'s turn with its file');
+    assert.equal(pTurn?.data.files?.length, 2, 'the agent feed serves P\'s turn with its two files');
     const pPath = `/v2/agent/messages/${sent.P.id}/entries/${pTurn.data.entry_id}`;
     const pHanded = await agent.request('POST', `${pPath}/receipt`, { outcome: 'handed' });
     assert.equal(pHanded.status, 200, `P receipt: ${pHanded.status} ${JSON.stringify(pHanded.body)}`);
-    const pUsed = await agent.request('POST', `${pPath}/file-use`, { file_id: pTurn.data.files[0].file_id, use: 'used' });
-    assert.equal(pUsed.status, 200, `P file-use: ${pUsed.status} ${JSON.stringify(pUsed.body)}`);
-    assert.equal(pUsed.body?.use, 'used', `P file-use: ${JSON.stringify(pUsed.body)}`);
-    // A report of use alone is not shown on the turn's delivery (a report with a transfer is), so for P what the
-    // turn shows is recorded and compared, not required.
-    fileUses.push({ label: 'P', item_id: sent.P.id, entry_id: pTurn.data.entry_id, file: pTurn.data.files[0], expect: null });
+    const byName = Object.fromEntries(pTurn.data.files.map(f => [f.name, f]));
+    for (const [name, report, expect] of [
+      ['p-notes.txt', { use: 'used' }, { transfer: undefined, use: 'used' }],
+      ['p-copy.txt', { transfer: 'transferred' }, { transfer: 'transferred', use: undefined }]]) {
+      const answer = await agent.request('POST', `${pPath}/file-use`, { file_id: byName[name].file_id, ...report });
+      assert.equal(answer.status, 200, `P file-use ${name}: ${answer.status} ${JSON.stringify(answer.body)}`);
+      // A report with only a use, or only a transfer, must read back on the turn as given.
+      fileUses.push({ label: 'P', item_id: sent.P.id, entry_id: pTurn.data.entry_id, file: byName[name], expect });
+    }
+    await fileUseBack('right after the reports');
     assert.equal((await answer('P')).status, 200, 'P answered');
 
     const served = await baseline();

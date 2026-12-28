@@ -294,9 +294,10 @@ the file (a file-use report); after the first restart with parking on, after a
 later restart and after the start with parking off, the agent must read the
 report back on that turn and download the file with the same sha256. A further
 chat, in a conversation of its own and with no agent reply, has a person's turn
-with a file; the agent takes it from its feed, hands it on and reports using the
-file, and then the person answers, so the next start with parking on leaves that
-chat on disk and must still come up. It then replies and reports a result by key on a parked chat
+with two files; the agent takes it from its feed, hands it on and reports one
+file as used only and the other as transferred only. Each report must read back
+on the turn as given, right away and after every restart. Then the person answers,
+so the next start with parking on leaves that chat on disk and must still come up. It then replies and reports a result by key on a parked chat
 and confirms what its feed serves next. After each later restart, and after the
 start with parking off, its feed from the saved cursor and a fresh baseline must
 be unchanged. All of this must match between parking off and on. Each pass ends with a
