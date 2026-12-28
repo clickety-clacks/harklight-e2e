@@ -283,7 +283,15 @@ setting, a shared chat reply and answer, a group, an agent reply and the second
 person's reply. Parking also moves write receipts out of memory. After the first
 restart, after the second, and after the account deletion, each write is sent
 again with its key and must return its first result, marked replayed. After the
-second restart another body under a used key must be refused. Each pass ends with a
+second restart another body under a used key must be refused. The agent's side is checked too.
+Before the first restart the agent takes a delivery baseline and confirms (hands
+on) everything it is served except on one chat. With parking on, the closed chats'
+agent-feed entries then leave memory. After the restart the agent reads its feed
+from its saved cursor and takes a fresh baseline, which must serve only the chat
+it never confirmed. It then replies and reports a result by key on a parked chat
+and confirms what its feed serves next. After each later restart, and after the
+start with parking off, its feed from the saved cursor and a fresh baseline must
+be unchanged. All of this must match between parking off and on. Each pass ends with a
 start with parking off, after one with it on. Both passes are saved as
 `chat-parking.json`. Nothing outside the Server shows whether a chat is parked,
 so the row relies on the parking rules and the first look a second after start.

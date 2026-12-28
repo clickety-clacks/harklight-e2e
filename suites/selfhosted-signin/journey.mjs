@@ -805,17 +805,82 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         assert.equal(again.status, write.first.status, `${stage}, ${write.label} again: ${again.status} ${JSON.stringify(again.body)}`);
         assert.equal(again.replayed, true, `${stage}, ${write.label} again: not marked replayed`);
         // The agent reply's replay is compared without its rev, and a changed rev is recorded.
-        const strip = body => (write.via === 'agent' ? { ...body, rev: undefined } : body);
+        // An agent write's replay is compared without its rev and message, which it renders as they are now;
+        // a change in either is recorded.
+        const strip = body => (write.via === 'agent' ? { ...body, rev: undefined, message: undefined } : body);
         assert.deepEqual(strip(again.body), strip(write.first.body), `${stage}, ${write.label} again: a different result`);
         outcome.push([write.label, again.status, again.replayed,
-          ...(write.via === 'agent' && again.body?.rev !== write.first.body?.rev ? [`rev ${write.first.body?.rev} then ${again.body?.rev}`] : [])]);
+          ...(write.via === 'agent' && again.body?.rev !== write.first.body?.rev ? [`rev ${write.first.body?.rev} then ${again.body?.rev}`] : []),
+          ...(write.via === 'agent' && JSON.stringify(again.body?.message) !== JSON.stringify(write.first.body?.message) ? ['message changed'] : [])]);
       }
       return outcome;
     };
 
+    // The agent's side of the chats: what its feed from a saved cursor and a fresh delivery baseline serve,
+    // without ids, times, revisions and positions.
+    const labelOf = id => Object.entries(sent).find(([, s]) => s.id === id)?.[0] ?? null;
+    const scrub = value => (Array.isArray(value) ? value.map(scrub)
+      : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value)
+        .filter(([k]) => !/(_id|_ids|_ms|^rev|^position|^token|^next_page|^continuation)$/.test(k)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, scrub(v)]))
+      : typeof value === 'string' ? (value.length > 10000 ? `${value.length} chars sha256 ${createHash('sha256').update(value).digest('hex')}` : plain(value))
+      : value);
+    const rows = changes => changes.filter(c => labelOf(c.data?.item_id)).map(c => [labelOf(c.data.item_id), c.kind, scrub(c.data)]);
+    const agentGet = async path => {
+      const answer = await agent.request('GET', path);
+      assert.equal(answer.status, 200, `agent ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
+      return answer.body;
+    };
+    const baseline = async () => {
+      const first = await agentGet(`/v2/agent/delivery-baseline?session=${session}`);
+      const changes = [];
+      for (let next = first.next_page; next;) {
+        const batch = await agentGet(`/v2/agent/delivery-baseline?session=${session}&page=${encodeURIComponent(next)}`);
+        changes.push(...batch.changes);
+        next = batch.next_page;
+      }
+      return { rev: first.rev, changes };
+    };
+    const agentFeed = async after => {
+      const changes = [];
+      let rev = after;
+      for (let more = true; more;) {
+        const batch = await agentGet(`/v2/agent/changes?after=${rev}&session=${session}`);
+        changes.push(...batch.changes);
+        more = batch.more; rev = batch.rev;
+      }
+      return { rev, changes };
+    };
+    // The agent confirms what it was served by handing it on, except on Z.
+    const confirm = async changes => {
+      const confirmed = [];
+      for (const c of changes) {
+        const label = labelOf(c.data?.item_id);
+        if (!label || label === 'Z') continue;
+        let path = null;
+        if (c.kind === 'entry' && c.data.author === 'person') path = `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/receipt`;
+        else if (c.kind === 'message' && c.data.terminal) path = `/v2/agent/messages/${c.data.item_id}/receipt`;
+        if (!path) continue;
+        const answer = await agent.request('POST', path, { outcome: 'handed' });
+        assert.equal(answer.status, 200, `confirm ${label} ${c.kind}: ${answer.status} ${JSON.stringify(answer.body)}`);
+        confirmed.push([label, c.kind]);
+      }
+      return confirmed;
+    };
+    const agentSide = async cursor => ({ feed: rows((await agentFeed(cursor)).changes), baseline: rows((await baseline()).changes) });
+
     const result = {};
+    const served = await baseline();
+    const cursor = served.rev;
+    result.agent_first = { baseline: rows(served.changes), confirmed: await confirm(served.changes) };
+    assert.ok(served.changes.some(c => labelOf(c.data?.item_id) === 'Z'), 'the first baseline serves Z');
+    // The agent goes away; its chats park and the Server restarts.
     await restart(env);
     result.replayed_after_park = await replay('after the first parking start');
+    // It comes back with its old cursor, and asks for a fresh baseline: only Z, which it never confirmed, is still pending.
+    result.agent_after_park = await agentSide(cursor);
+    const pendingLabels = [...new Set(result.agent_after_park.baseline.map(([label]) => label))];
+    assert.deepEqual(pendingLabels, ['Z'], `after parking a fresh baseline serves ${JSON.stringify(pendingLabels)}`);
+    const parkedCursor = (await agentFeed(cursor)).rev;
     result.parked = { app: await view(), member: await view('member') };
     const { list: before } = await items();
     const continuation = before.continuation ? { 'harklight-continuation': before.continuation } : {};
@@ -833,12 +898,18 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       assert.ok(text === lateLarge, `${stage}: X's late large reply differs`);
     };
     await wholeOnX('after writing it');
+    // The agent replies and reports a result on parked chats, by key, and confirms what it is served next.
+    await keyed('agent reply on a parked chat', 'agent', 'POST', `/v2/agent/messages/${sent.Y.id}/replies`, { text: 'Y keyed agent reply' });
+    await keyed('agent result on a parked chat', 'agent', 'POST', `/v2/agent/messages/${sent.Y.id}/result`, { status: 'applied' });
     const again = await answer('X');
     result.answer_again = [again.status, again.body?.error ?? null];
     await readThrough('Z', 1);
     const s = (await items('member')).byLabel.S;
     assert.equal((await asMember('POST', `/v2/items/${s.item_id}/replies`, { text: 'A late word on S' })).status, 200, 'the member replies on S');
     result.written = { app: await view(), member: await view('member') };
+    const late = await agentFeed(parkedCursor);
+    result.agent_late = { feed: rows(late.changes), confirmed: await confirm(late.changes) };
+    result.agent_written = await agentSide(cursor);
 
     // The change feed from before the writes brings each written chat once per change, as the writes made them.
     const changed = {};
@@ -858,6 +929,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // A restart parks what is due again and loses nothing.
     await restart(env);
     assert.deepEqual({ app: await view(), member: await view('member') }, result.written, 'after a restart the chats differ');
+    result.agent_after_restart = await agentSide(cursor);
     result.replayed_after_restart = await replay('after a restart that skips parked receipts');
     // Another body under a used key is refused.
     const conflicted = [];
@@ -880,13 +952,16 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     assert.equal((await asMember('GET', '/v2/me')).status, 401, 'the deleted member is signed out');
     await wholeOnX('after a restart');
     result.deleted = await view();
+    result.agent_deleted = await agentSide(cursor);
     await restart(env);
     assert.deepEqual(await view(), result.deleted, 'after deleting the member and a restart the chats differ');
+    assert.deepEqual(await agentSide(cursor), result.agent_deleted, 'after a restart the agent is served something else');
     result.replayed_after_deletion = await replay('after deleting an account with parked receipts', receipts.filter(w => w.via !== 'member'));
     // A start with parking off after one with it on.
     await restart(base);
     assert.deepEqual(await view(), result.deleted, 'a start with parking off after one with it on changed the chats');
     await wholeOnX('after a start with parking off');
+    assert.deepEqual(await agentSide(cursor), result.agent_deleted, 'a start with parking off serves the agent something else');
     assert.equal(server.exitCode, null);
     await app.close();
     await memberPage.context().close();
