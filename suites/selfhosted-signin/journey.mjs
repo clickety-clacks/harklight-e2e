@@ -857,7 +857,16 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         const label = labelOf(c.data?.item_id);
         if (!label || label === 'Z') continue;
         let path = null;
-        if (c.kind === 'entry' && c.data.author === 'person') path = `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/receipt`;
+        if (c.kind === 'entry' && c.data.author === 'person') {
+          path = `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/receipt`;
+          // The agent reports using each file the person attached.
+          for (const file of c.data.files ?? []) {
+            const used = await agent.request('POST', `/v2/agent/messages/${c.data.item_id}/entries/${c.data.entry_id}/file-use`,
+              { file_id: file.file_id, transfer: 'transferred', use: 'used' });
+            assert.equal(used.status, 200, `file-use on ${label}: ${used.status} ${JSON.stringify(used.body)}`);
+            fileUses.push({ label, item_id: c.data.item_id, entry_id: c.data.entry_id, file });
+          }
+        }
         else if (c.kind === 'message' && c.data.terminal) path = `/v2/agent/messages/${c.data.item_id}/receipt`;
         if (!path) continue;
         const answer = await agent.request('POST', path, { outcome: 'handed' });
@@ -865,6 +874,22 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         confirmed.push([label, c.kind]);
       }
       return confirmed;
+    };
+    // The file-use reports and the files they name, as the agent reads them back.
+    const fileUses = [];
+    const fileUseBack = async stage => {
+      const back = [];
+      for (const use of fileUses) {
+        const page = await agentGet(`/v2/agent/messages/${use.item_id}/entries?limit=200`);
+        const entry = page.entries.find(e => e.entry_id === use.entry_id);
+        const report = entry?.delivery?.file_uses?.find(u => u.file_id === use.file.file_id);
+        assert.deepEqual(report && { transfer: report.transfer, use: report.use }, { transfer: 'transferred', use: 'used' }, `${stage}: the file-use report on ${use.label}`);
+        const bytes = await agent.download(use.file.file_id);
+        assert.equal(bytes.status, 200, `${stage}: the agent downloads ${use.file.name}`);
+        assert.equal(createHash('sha256').update(bytes.body).digest('hex'), use.file.sha256, `${stage}: ${use.file.name} bytes`);
+        back.push([use.label, use.file.name, report.transfer, report.use]);
+      }
+      return back;
     };
     const agentSide = async cursor => ({ feed: rows((await agentFeed(cursor)).changes), baseline: rows((await baseline()).changes) });
 
@@ -876,6 +901,8 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     // The agent goes away; its chats park and the Server restarts.
     await restart(env);
     result.replayed_after_park = await replay('after the first parking start');
+    assert.ok(fileUses.length > 0, 'the agent reported using no file');
+    result.file_uses_after_park = await fileUseBack('after the first parking start');
     // It comes back with its old cursor and asks for a fresh baseline, which serves nothing it confirmed. Retrying
     // its first baseline page still serves Z, which it never confirmed.
     result.agent_after_park = await agentSide(cursor);
@@ -954,6 +981,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     }
     assert.equal((await asMember('GET', '/v2/me')).status, 401, 'the deleted member is signed out');
     await wholeOnX('after a restart');
+    result.file_uses_after_restart = await fileUseBack('after a restart');
     result.deleted = await view();
     result.agent_deleted = await agentSide(cursor);
     await restart(env);
@@ -964,6 +992,7 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
     await restart(base);
     assert.deepEqual(await view(), result.deleted, 'a start with parking off after one with it on changed the chats');
     await wholeOnX('after a start with parking off');
+    assert.deepEqual(await fileUseBack('after a start with parking off'), result.file_uses_after_park, 'a start with parking off changed the file-use reports');
     assert.deepEqual(await agentSide(cursor), result.agent_deleted, 'a start with parking off serves the agent something else');
     assert.equal(server.exitCode, null);
     await app.close();
@@ -1175,9 +1204,9 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
     '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=agent'], { stdio: 'pipe' });
   const call = (options, body) => new Promise((done, fail) => {
     const request = https.request({ host: 'localhost', agent: false, rejectUnauthorized: false, ...options }, response => {
-      let text = '';
-      response.on('data', part => { text += part; });
-      response.on('end', () => done({ status: response.statusCode, text, headers: response.headers }));
+      const parts = [];
+      response.on('data', part => { parts.push(part); });
+      response.on('end', () => { const bytes = Buffer.concat(parts); done({ status: response.statusCode, text: bytes.toString('utf8'), bytes, headers: response.headers }); });
       response.on('error', fail);
     });
     request.on('error', fail);
@@ -1205,6 +1234,11 @@ async function connectAgent(origin, page, [devicePort, enrollPort], name = 'agen
       headers: { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'idempotency-key': randomUUID(),
         'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` } }, bytes);
     return { status: answer.status, body: answer.text ? JSON.parse(answer.text) : null };
+  };
+  // A stored file's bytes.
+  status.download = async fileId => {
+    const answer = await call({ port: devicePort, path: `/v2/files/${fileId}`, method: 'GET', key: readFileSync(key), cert: readFileSync(cert) });
+    return { status: answer.status, body: answer.bytes };
   };
   return status;
 }
