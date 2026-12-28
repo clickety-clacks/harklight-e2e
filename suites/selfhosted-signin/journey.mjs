@@ -840,11 +840,11 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       }
       return { rev: first.rev, token: first.next_page, changes };
     };
-    const agentFeed = async after => {
+    const agentFeed = async (after, feedSession = session) => {
       const changes = [];
       let rev = after;
       for (let more = true; more;) {
-        const batch = await agentGet(`/v2/agent/changes?after=${rev}&session=${session}`);
+        const batch = await agentGet(`/v2/agent/changes?after=${rev}&session=${feedSession}`);
         changes.push(...batch.changes);
         more = batch.more; rev = batch.rev;
       }
@@ -883,17 +883,41 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
         const page = await agentGet(`/v2/agent/messages/${use.item_id}/entries?limit=200`);
         const entry = page.entries.find(e => e.entry_id === use.entry_id);
         const report = entry?.delivery?.file_uses?.find(u => u.file_id === use.file.file_id);
-        assert.deepEqual(report && { transfer: report.transfer, use: report.use }, { transfer: 'transferred', use: 'used' }, `${stage}: the file-use report on ${use.label}`);
+        const expect = use.expect ?? { transfer: 'transferred', use: 'used' };
+        assert.deepEqual(report && Object.fromEntries(Object.keys(expect).map(k => [k, report[k]])), expect, `${stage}: the file-use report on ${use.label}`);
         const bytes = await agent.download(use.file.file_id);
         assert.equal(bytes.status, 200, `${stage}: the agent downloads ${use.file.name}`);
         assert.equal(createHash('sha256').update(bytes.body).digest('hex'), use.file.sha256, `${stage}: ${use.file.name} bytes`);
-        back.push([use.label, use.file.name, report.transfer, report.use]);
+        back.push([use.label, use.file.name, report.transfer ?? null, report.use ?? null]);
       }
       return back;
     };
     const agentSide = async cursor => ({ feed: rows((await agentFeed(cursor)).changes), baseline: rows((await baseline()).changes) });
 
     const result = {};
+    // P, in a conversation of its own: a person's turn with a file on a chat with no agent reply. The agent takes
+    // the turn from its feed, hands it on and reports using the file; then the person answers, so the next start
+    // with parking on leaves the chat on disk.
+    const pSession = randomUUID();
+    const pSent = await agent.request('POST', '/v2/agent/messages', { sender: 'app:e2e/parking', session: pSession,
+      message: { title: `Parked P ${run}`, created_at: Date.now(), message_type: 'request', answer_ui: replyUi } });
+    assert.equal(pSent.status, 200, `send P: ${pSent.status} ${JSON.stringify(pSent.body)}`);
+    sent.P = { id: pSent.body.message.item_id, shared: false };
+    const pUpload = await app.request.fetch(`${origin}/v2/files`, { method: 'POST', data: Buffer.from(`file for P ${'p'.repeat(3000)}`),
+      headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/octet-stream', 'idempotency-key': randomUUID(),
+        'content-disposition': "attachment; filename*=UTF-8''p-notes.txt" } });
+    assert.equal(pUpload.status(), 201, `P upload: ${pUpload.status()}`);
+    await ok('POST', `/v2/items/${sent.P.id}/replies`, { text: 'A file for P', file_ids: [(await pUpload.json()).file_id] });
+    const pTurn = (await agentFeed(0, pSession)).changes.find(c => c.kind === 'entry' && c.data.item_id === sent.P.id && c.data.author === 'person');
+    assert.ok(pTurn?.data.files?.length, 'the agent feed serves P\'s turn with its file');
+    const pPath = `/v2/agent/messages/${sent.P.id}/entries/${pTurn.data.entry_id}`;
+    const pHanded = await agent.request('POST', `${pPath}/receipt`, { outcome: 'handed' });
+    assert.equal(pHanded.status, 200, `P receipt: ${pHanded.status} ${JSON.stringify(pHanded.body)}`);
+    const pUsed = await agent.request('POST', `${pPath}/file-use`, { file_id: pTurn.data.files[0].file_id, use: 'used' });
+    assert.equal(pUsed.status, 200, `P file-use: ${pUsed.status} ${JSON.stringify(pUsed.body)}`);
+    fileUses.push({ label: 'P', item_id: sent.P.id, entry_id: pTurn.data.entry_id, file: pTurn.data.files[0], expect: { use: 'used' } });
+    assert.equal((await answer('P')).status, 200, 'P answered');
+
     const served = await baseline();
     const cursor = served.rev;
     result.agent_first = { baseline: rows(served.changes), confirmed: await confirm(served.changes) };
