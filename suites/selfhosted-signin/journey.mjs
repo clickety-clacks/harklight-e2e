@@ -296,7 +296,7 @@ function serverPeakMiB() {
 // one, marked replayed. Then, after a restart, the app sends a burst of keyed
 // writes at once, as reconnecting devices do.
 async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
-  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, and a burst of keyed writes and new connections right after a restart all succeed', async () => {
+  await scenario('SH-07 With sign-in on, an app\'s keyed acknowledge, reply, answer and settings writes, its shared chat replies and answers and its group changes each return their result, the same request again returns that result marked replayed, a keyed Chat reply carries its key as client_operation_id only for the device that sent it, through the change stream, history, a restart and parked chats, and a burst of keyed writes and new connections right after a restart all succeed', async () => {
     const run = randomBytes(4).toString('hex');
     const flags = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' };
     assert.ok(owner && secondPersonId, 'the journey has no owner or second person');
@@ -351,6 +351,133 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
       assert.equal(answer.body.error, 'idempotency_conflict');
     };
 
+    // Chat reply correlation. The client that sent a Chat reply with an
+    // Idempotency-Key sees that key as the committed entry's
+    // client_operation_id: in the POST result and its replay, on the live and
+    // resumed change stream, in the change batch and in the chat's history.
+    // Another device of the same person, the person's browser and the agent
+    // never see it.
+    const second = await signInApp(origin, page);
+    const asSecond = (method, path, data) => call(method, path, data, { authorization: `Bearer ${second}` });
+    const asBrowser = (method, path) => page.evaluate(async ({ method, path, features }) => {
+      const response = await fetch(path, { method, headers: { 'harklight-api-version': '2026-12-12', ...(features && { 'harklight-features': features }) } });
+      const text = await response.text();
+      return { status: response.status, body: text ? JSON.parse(text) : null };
+    }, { method, path, features });
+    const feedHost = new URL(origin);
+    // The change stream as a device reads it (Accept: text/event-stream).
+    const stream = (as, after, headers = {}) => new Promise((opened, fail) => {
+      const events = [], waiting = [];
+      let buffer = '';
+      const request = https.request({ host: feedHost.hostname, port: feedHost.port, path: `/v2/changes?after=${after}`, agent: false, rejectUnauthorized: false,
+        headers: { authorization: `Bearer ${as}`, accept: 'text/event-stream', 'harklight-api-version': '2026-12-12',
+          ...(features && { 'harklight-features': features }), ...headers } }, response => {
+        if (response.statusCode !== 200) { response.resume(); fail(new Error(`change stream: ${response.statusCode}`)); return; }
+        response.setEncoding('utf8');
+        response.on('data', part => {
+          buffer += part;
+          let end;
+          while ((end = buffer.indexOf('\n\n')) >= 0) {
+            const block = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+            const event = {};
+            for (const line of block.split('\n')) {
+              const at = line.indexOf(':');
+              if (at > 0) event[line.slice(0, at)] = line.slice(at + 1).trimStart();
+            }
+            if (event.data) { try { event.data = JSON.parse(event.data); } catch { /* not JSON */ } }
+            events.push(event);
+            for (const w of waiting.splice(0)) w();
+          }
+        });
+        response.on('error', () => {});
+        opened({
+          // The first entry event for `entryId`.
+          entry: async (entryId, ms = 20000) => {
+            const deadline = Date.now() + ms;
+            while (true) {
+              const found = events.find(e => e.event === 'entry' && e.data?.entry_id === entryId);
+              if (found) return found.data;
+              if (Date.now() >= deadline) throw new Error(`the change stream brought no entry ${entryId}: ${JSON.stringify(events.map(e => e.event))}`);
+              await new Promise(r => { waiting.push(r); setTimeout(r, 250); });
+            }
+          },
+          close: () => request.destroy(),
+        });
+      });
+      request.on('error', error => { if (!request.destroyed) fail(error); });
+      request.end();
+    });
+    const entryIn = async (read, path, entryId) => {
+      const answer = await read('GET', `${path}?limit=200`);
+      assert.equal(answer.status, 200, `${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
+      const found = answer.body.entries.find(e => e.entry_id === entryId);
+      assert.ok(found, `${path} lacks entry ${entryId}`);
+      return { found, entries: answer.body.entries };
+    };
+    const changesFor = async (as, after, continuation) => {
+      const seen = [];
+      for (let more = true; more;) {
+        const batch = await call('GET', `/v2/changes?after=${after}`, undefined, { authorization: `Bearer ${as}`, accept: 'application/json', ...continuation });
+        assert.equal(batch.status, 200, `changes: ${batch.status} ${JSON.stringify(batch.body)}`);
+        seen.push(...batch.body.changes);
+        more = batch.body.more; after = batch.body.rev;
+      }
+      return seen;
+    };
+    const correlation = { applies: null, replies: [] };
+    // The history every client reads for one correlated reply: the sender has the key, nobody else has any key.
+    const correlationReads = async (stage, { label, key, entryId, itemId, agentId, rev, continuation, otherBase }) => {
+      const mine = await entryIn(call, `/v2/items/${itemId}/entries`, entryId);
+      assert.equal(mine.found.client_operation_id, key, `${label}, ${stage}: the sending device's history read`);
+      for (const [who, read, path] of [['the second device', asSecond, `/v2/items/${itemId}/entries`],
+        ['the browser', asBrowser, `/v2/items/${itemId}/entries`],
+        ['the agent', (m, p) => agent.request(m, p, undefined, features ? { 'harklight-features': features } : {}), `/v2/agent/messages/${agentId}/entries`]]) {
+        const theirs = await read('GET', `${path}?limit=200`);
+        assert.equal(theirs.status, 200, `${label}, ${stage}: ${who} reads the chat: ${theirs.status} ${JSON.stringify(theirs.body)}`);
+        assert.ok(theirs.body.entries.length > 0, `${label}, ${stage}: ${who} reads no entries`);
+        assert.ok(theirs.body.entries.every(e => !('client_operation_id' in e)), `${label}, ${stage}: ${who} sees a reply key`);
+      }
+      const mineChanges = (await changesFor(bearer, rev, continuation)).filter(c => c.kind === 'entry' && c.data?.entry_id === entryId);
+      assert.ok(mineChanges.length > 0 && mineChanges.every(c => c.data.client_operation_id === key), `${label}, ${stage}: the sending device's change batch`);
+      const otherChanges = await changesFor(second, otherBase.rev, otherBase.continuation);
+      assert.ok(otherChanges.some(c => c.kind === 'entry' && c.data?.entry_id === entryId), `${label}, ${stage}: the second device's change batch lacks the reply`);
+      assert.ok(otherChanges.every(c => !('client_operation_id' in (c.data ?? {}))), `${label}, ${stage}: the second device's change batch has a reply key`);
+    };
+    // Sends a Chat reply by key with both devices' change streams open, and checks every view of it.
+    const correlated = async (label, itemId, agentId, data) => {
+      // Each device resumes from its own snapshot: a continuation token belongs to the device that read it.
+      const baseline = async as => {
+        const inbox = await call('GET', '/v2/inbox?limit=1', undefined, { authorization: `Bearer ${as}` });
+        assert.equal(inbox.status, 200, JSON.stringify(inbox.body));
+        return { rev: inbox.body.rev, continuation: inbox.body.continuation ? { 'harklight-continuation': inbox.body.continuation } : {} };
+      };
+      const [base, otherBase] = await Promise.all([baseline(bearer), baseline(second)]);
+      const { rev, continuation } = base;
+      const [mine, theirs] = await Promise.all([stream(bearer, rev, continuation), stream(second, otherBase.rev, otherBase.continuation)]);
+      let written;
+      try {
+        written = await keyed(label, 'POST', `/v2/items/${itemId}/replies`, data);
+        const entryId = written.body.entry?.entry_id;
+        assert.ok(entryId, `${label}: the result has no entry: ${JSON.stringify(written.body)}`);
+        if (correlation.applies === null) correlation.applies = 'client_operation_id' in written.body.entry;
+        if (!correlation.applies) return written;
+        // keyed() has already checked the replay returns the same entry.
+        assert.equal(written.body.entry.client_operation_id, written.key, `${label}: the POST result's client_operation_id`);
+        const live = await mine.entry(entryId);
+        assert.equal(live.client_operation_id, written.key, `${label}: the sending device's live change stream`);
+        const elsewhere = await theirs.entry(entryId);
+        assert.ok(!('client_operation_id' in elsewhere), `${label}: the second device's live change stream has a reply key`);
+        const reply = { label, key: written.key, entryId, itemId, agentId, rev, continuation, otherBase };
+        // Reconnecting from the same position replays the entry with its key.
+        const resumed = await stream(bearer, rev, { ...continuation, 'last-event-id': String(rev) });
+        try { assert.equal((await resumed.entry(entryId)).client_operation_id, written.key, `${label}: the sending device's resumed change stream`); }
+        finally { resumed.close(); }
+        await correlationReads('right away', reply);
+        correlation.replies.push(reply);
+      } finally { mine.close(); theirs.close(); }
+      return written;
+    };
+
     const choices = { schema: 'attention-client.actions/1', actions: [
       { id: 'proceed', label: 'Proceed', kind: 'value', value: { pick: 'proceed' } },
       { id: 'reply', label: 'Reply', kind: 'text' }] };
@@ -377,7 +504,7 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     const title = name => `${name} ${run}`;
     await send(title('Keyed acknowledge'), fyi);
     await send(title('Keyed reply'), { message_type: 'request', answer_ui: choices });
-    await send(title('Keyed answer'), { message_type: 'request', answer_ui: choices });
+    const sentAnswer = await send(title('Keyed answer'), { message_type: 'request', answer_ui: choices });
     const burstTitles = Array.from({ length: 6 }, (_, n) => title(`Keyed burst ${n + 1}`));
     for (const burst of burstTitles) await send(burst, fyi);
 
@@ -390,6 +517,7 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     await conflicts('reply', 'POST', `/v2/items/${replied.item_id}/replies`, reply.key, { text: `Another reply ${run}` });
 
     const answered = await inboxItem(title('Keyed answer'));
+    await correlated('chat reply', answered.item_id, sentAnswer.message.item_id, { text: `Correlated reply ${run}` });
     const answer = await keyed('answer', 'POST', `/v2/items/${answered.item_id}/answer`,
       { request_revision: answered.request_revision, choice: 'proceed' });
     assert.equal(answer.body.item?.terminal?.state, 'answered', JSON.stringify(answer.body.item?.terminal));
@@ -403,10 +531,10 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     const covered = ['acknowledge', 'reply', 'answer', 'alerts setting'];
     let sharedItem = null;
     if (shared) {
-      await send(title('Keyed shared request'), { message_type: 'request', answer_ui: choices },
+      const sentShared = await send(title('Keyed shared request'), { message_type: 'request', answer_ui: choices },
         { kind: 'people', people: [owner, secondPersonId] });
       sharedItem = await inboxItem(title('Keyed shared request'));
-      const chat = await keyed('shared chat reply', 'POST', `/v2/items/${sharedItem.item_id}/replies`, { text: `Shared reply ${run}` });
+      const chat = await correlated('shared chat reply', sharedItem.item_id, sentShared.message.item_id, { text: `Shared reply ${run}` });
       await conflicts('shared chat reply', 'POST', `/v2/items/${sharedItem.item_id}/replies`, chat.key, { text: `Other shared reply ${run}` });
       await keyed('shared answer', 'POST', `/v2/items/${sharedItem.item_id}/answer`,
         { request_revision: sharedItem.request_revision, choice: 'proceed' });
@@ -458,13 +586,30 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     for (const burst of burstTitles) assert.equal((await inboxItem(burst)).acknowledged, true, `"${burst}" is not acknowledged`);
     assert.equal(server.exitCode, null, 'the Server stopped during the burst');
     const peak = serverPeakMiB();
+    // The answered chats' correlated replies read the same after the restart,
+    // and after a start that parks closed chats out of memory.
+    let correlationNote;
+    if (correlation.applies) {
+      for (const reply of correlation.replies) await correlationReads('after a restart', reply);
+      await stopServer();
+      start({ ...flags, ATTENTION_SERVER_PARK_CLOSED_CHATS: '1', ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS: '0' });
+      await ready();
+      // The Server looks for chats to park a second after it starts.
+      await new Promise(r => setTimeout(r, 3000));
+      for (const reply of correlation.replies) await correlationReads('after a start with closed chats parked', reply);
+      correlationNote = ` The ${correlation.replies.map(r => r.label).join(' and ')} sent by key carried that key as client_operation_id` +
+        ' in the POST result and its replay, on the sending device\'s live and resumed change stream, in its change batch and its history' +
+        ', right away, after a restart and after a start with closed chats parked; a second device of the same person, the person\'s browser and the agent never saw it.';
+    } else {
+      correlationNote = ' Chat reply correlation left out: this Server returns no client_operation_id.';
+    }
     await app.close();
 
     return `Each of ${covered.join(', ')} answered 200, and the same request again returned the same result marked replayed` +
       `; another body under a used key was refused with 409. After a restart, ${writes.length} keyed writes sent at once all succeeded and replayed` +
       `, while 30 agents and 30 apps each opened a new connection at once and were all answered (slowest ${slowest} ms)` +
       `. Server peak resident memory: ${peak} MiB.` +
-      (shared ? '' : ' Shared chat and groups left out: this Server does not offer them.');
+      (shared ? '' : ' Shared chat and groups left out: this Server does not offer them.') + correlationNote;
   }, ['enroll', 'send', 'answer', 'chat', 'shared-groups']);
 }
 

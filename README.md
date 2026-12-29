@@ -249,6 +249,18 @@ answered; the row reports the slowest connection. The row reports the
 Server's peak resident memory but does not judge it. A Server without shared
 messages and groups runs the rest and says so.
 
+SH-07 also checks Chat reply correlation. A second app is signed in for the
+owner, and with both apps' change streams open the first app sends a Chat reply
+by key on an ordinary chat and on a shared chat. The key must come back as the
+entry's `client_operation_id` in the POST result and its replay, on the sending
+app's live change stream and when it reconnects from the same position, in its
+change batch and in the chat's history. The second app's stream, batch and
+history, the owner's browser and the agent must carry no `client_operation_id`.
+Both chats are then answered; the history and batch reads repeat after the
+restart and after a start with `ATTENTION_SERVER_PARK_CLOSED_CHATS=1`, which
+parks the closed chats. A Server whose reply result has no `client_operation_id`
+leaves this part out and says so.
+
 SH-08 then has two agents send requests in an agent session and reply in their
 chats while the owner's app reads part of one chat and all of another, receives
 replies after a read, and answers a request. On a Server with shared messages, a
