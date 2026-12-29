@@ -426,7 +426,7 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
     };
     const correlation = { applies: null, replies: [] };
     // The history every client reads for one correlated reply: the sender has the key, nobody else has any key.
-    const correlationReads = async (stage, { label, key, entryId, itemId, agentId, rev, continuation }) => {
+    const correlationReads = async (stage, { label, key, entryId, itemId, agentId, rev, continuation, otherBase }) => {
       const mine = await entryIn(call, `/v2/items/${itemId}/entries`, entryId);
       assert.equal(mine.found.client_operation_id, key, `${label}, ${stage}: the sending device's history read`);
       for (const [who, read, path] of [['the second device', asSecond, `/v2/items/${itemId}/entries`],
@@ -439,17 +439,21 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
       }
       const mineChanges = (await changesFor(bearer, rev, continuation)).filter(c => c.kind === 'entry' && c.data?.entry_id === entryId);
       assert.ok(mineChanges.length > 0 && mineChanges.every(c => c.data.client_operation_id === key), `${label}, ${stage}: the sending device's change batch`);
-      const otherChanges = await changesFor(second, rev, continuation);
+      const otherChanges = await changesFor(second, otherBase.rev, otherBase.continuation);
       assert.ok(otherChanges.some(c => c.kind === 'entry' && c.data?.entry_id === entryId), `${label}, ${stage}: the second device's change batch lacks the reply`);
       assert.ok(otherChanges.every(c => !('client_operation_id' in (c.data ?? {}))), `${label}, ${stage}: the second device's change batch has a reply key`);
     };
     // Sends a Chat reply by key with both devices' change streams open, and checks every view of it.
     const correlated = async (label, itemId, agentId, data) => {
-      const inbox = await call('GET', '/v2/inbox?limit=1');
-      assert.equal(inbox.status, 200, JSON.stringify(inbox.body));
-      const { rev } = inbox.body;
-      const continuation = inbox.body.continuation ? { 'harklight-continuation': inbox.body.continuation } : {};
-      const [mine, theirs] = await Promise.all([stream(bearer, rev, continuation), stream(second, rev, continuation)]);
+      // Each device resumes from its own snapshot: a continuation token belongs to the device that read it.
+      const baseline = async as => {
+        const inbox = await call('GET', '/v2/inbox?limit=1', undefined, { authorization: `Bearer ${as}` });
+        assert.equal(inbox.status, 200, JSON.stringify(inbox.body));
+        return { rev: inbox.body.rev, continuation: inbox.body.continuation ? { 'harklight-continuation': inbox.body.continuation } : {} };
+      };
+      const [base, otherBase] = await Promise.all([baseline(bearer), baseline(second)]);
+      const { rev, continuation } = base;
+      const [mine, theirs] = await Promise.all([stream(bearer, rev, continuation), stream(second, otherBase.rev, otherBase.continuation)]);
       let written;
       try {
         written = await keyed(label, 'POST', `/v2/items/${itemId}/replies`, data);
@@ -463,7 +467,7 @@ async function keyedWritesJourney(origin, page, ports, start, pkg, ready) {
         assert.equal(live.client_operation_id, written.key, `${label}: the sending device's live change stream`);
         const elsewhere = await theirs.entry(entryId);
         assert.ok(!('client_operation_id' in elsewhere), `${label}: the second device's live change stream has a reply key`);
-        const reply = { label, key: written.key, entryId, itemId, agentId, rev, continuation };
+        const reply = { label, key: written.key, entryId, itemId, agentId, rev, continuation, otherBase };
         // Reconnecting from the same position replays the entry with its key.
         const resumed = await stream(bearer, rev, { ...continuation, 'last-event-id': String(rev) });
         try { assert.equal((await resumed.entry(entryId)).client_operation_id, written.key, `${label}: the sending device's resumed change stream`); }
