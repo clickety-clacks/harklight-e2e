@@ -218,8 +218,20 @@ if [[ $(L stack) == true ]]; then
     fi
     env_opt+=(--env "$setting")
   done < <(q "(t.legs.find(l=>l.leg===\"$leg\").server_env ?? []).join(\"\\n\")")
-  python3 "$fixture" up --root "$root" --server-package "$server_pkg" --push-sink ${web_opt[@]+"${web_opt[@]}"} ${env_opt[@]+"${env_opt[@]}"} >>"$log" 2>&1 \
-    || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
+  # The fixture picks each listener's port on its own; two listeners can be handed the same one, and the Server
+  # then cannot bind the second (its web sign-in fails to start). Start again until every listener has its own.
+  for attempt in 1 2 3 4 5; do
+    python3 "$fixture" up --root "$root" --server-package "$server_pkg" --push-sink ${web_opt[@]+"${web_opt[@]}"} ${env_opt[@]+"${env_opt[@]}"} >>"$log" 2>&1 \
+      || { cp "$root"/main/logs/*.log "$out/logs/" 2>/dev/null; fail "the Server did not start"; exit; }
+    shared_port=$(node -e '
+      const ports = Object.values(JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main.ports);
+      process.stdout.write(ports.length === new Set(ports).size ? "" : ports.join(","));' "$root/stack.json")
+    [[ -z $shared_port ]] && break
+    echo "LEG NOTE attempt $attempt: listeners share a port ($shared_port); starting the stack again" >>"$log"
+    python3 "$fixture" down --root "$root" >>"$log" 2>&1 || true
+    rm -rf "$root"/main "$root/stack.json"
+  done
+  [[ -z $shared_port ]] || { fail "the stack fixture gave two listeners the same port ($shared_port) on every attempt"; exit; }
   server_json=$(node -e '
     const s = JSON.parse(require("fs").readFileSync(process.argv[1])).servers.main;
     const f = JSON.parse(process.argv[2]);
