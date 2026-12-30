@@ -271,7 +271,8 @@ counts, and a restart must rebuild the same list. The normalized list (order,
 reply rows, unread counts and inbox counts) is saved as `chat-ranking.json` in the
 leg's artifact so two Server builds can be compared.
 
-SH-09 runs one set of steps twice, first with chat parking off and then with
+SH-09 runs one set of steps twice, first with chat parking off
+(`ATTENTION_SERVER_PARK_CLOSED_CHATS=0`, the opt-out) and then with
 `ATTENTION_SERVER_PARK_CLOSED_CHATS=1` and `ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS=0`.
 With parking on, the Server moves closed, fully read chats out of memory a second
 after it starts. Each time a second person joins the organization, and an agent
@@ -316,6 +317,20 @@ be unchanged. All of this must match between parking off and on. Each pass ends 
 start with parking off, after one with it on. Both passes are saved as
 `chat-parking.json`. Nothing outside the Server shows whether a chat is parked,
 so the row relies on the parking rules and the first look a second after start.
+
+SH-10 starts the same store without `ATTENTION_SERVER_PARK_CLOSED_CHATS` at all,
+as a packaged Server runs by default from v0.2.105 (only
+`ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS=0` is set, so a chat need not wait
+a day). An agent sends a request and 32 replies of about 1 MB each, every one
+kept inline; the person reads them all, replies and answers, and the agent
+confirms its feed. The Server then starts once with the opt-out and once
+without the setting: both times the chat must read back exactly as written
+(each reply checked by sha256), and so it must after a late person reply and
+another start without the setting. Since parking shows nowhere else, the
+Server's resident memory right after each start is the evidence: without the
+setting it must be smaller by at least a quarter of the chat's 30 MiB. Both
+figures are saved as `chat-parking-default.json`. Against a published release
+before v0.2.105 the row is reported as inapplicable.
 
 To run just the journey against a local package:
 
