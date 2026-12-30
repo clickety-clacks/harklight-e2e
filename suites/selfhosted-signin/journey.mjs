@@ -246,7 +246,10 @@ async function runJourney() {
   if (people.status === 'pass') {
     await keyedWritesJourney(origin, page, ports, start, pkg, ready);
     await chatRankingJourney(origin, page, ports, start, ready);
-    await parkedChatsJourney(origin, page, ports, start, pkg, ready);
+    // Closed chats park by default from Server v0.2.105; commit builds are held to it too.
+    const parksByDefault = !(version && releaseTag === `v${version[1]}` &&
+      (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 105)));
+    await parkedChatsJourney(origin, page, ports, start, pkg, ready, parksByDefault);
   }
   const olderThanIdleExpiry = version && releaseTag === `v${version[1]}` &&
     (Number(version[2]) < 2 || (version[2] === '2' && Number(version[3]) < 75));
@@ -288,6 +291,18 @@ function serverPeakMiB() {
     catch { /* the process has ended */ }
   }
   return Math.round(peak / 1024);
+}
+
+// The resident memory of the running Server's processes now, in MiB.
+function serverRssMiB() {
+  let total = 0;
+  for (const line of execFileSync('ps', ['-eo', 'pid=,pgid='], { encoding: 'utf8' }).trim().split('\n')) {
+    const [pid, group] = line.trim().split(/\s+/).map(Number);
+    if (group !== server.pid) continue;
+    try { total += Number(/VmRSS:\s+(\d+) kB/.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1] ?? 0); }
+    catch { /* the process has ended */ }
+  }
+  return Math.round(total / 1024);
 }
 
 // With sign-in on, a signed-in app's writes that carry an Idempotency-Key keep
@@ -769,8 +784,10 @@ async function chatRankingJourney(origin, page, ports, start, ready) {
 // Closed, fully read chats leave the Server's memory when parking is on
 // (ATTENTION_SERVER_PARK_CLOSED_CHATS). The same steps run with parking off and
 // on, and everything a person or an agent can see must come out the same.
-async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
-  const base = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1' };
+// Parking off is the opt-out, ATTENTION_SERVER_PARK_CLOSED_CHATS=0. SH-10 starts
+// the Server without the setting, as a packaged Server runs by default.
+async function parkedChatsJourney(origin, page, ports, start, pkg, ready, parksByDefault) {
+  const base = { ATTENTION_SERVER_PEOPLE: '1', ATTENTION_SERVER_SHARED_MESSAGES: '1', ATTENTION_SERVER_GROUPS: '1', ATTENTION_SERVER_PARK_CLOSED_CHATS: '0' };
   const parking = { ...base, ATTENTION_SERVER_PARK_CLOSED_CHATS: '1', ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS: '0' };
   const harklight = join(pkg, 'bin/harklight');
   const store = join(state, 'relay.sqlite3');
@@ -1193,6 +1210,103 @@ async function parkedChatsJourney(origin, page, ports, start, pkg, ready) {
       ', a read position moved back, the member\'s late shared reply, the change feed from before the writes, two restarts, deleting the second person, a restart and then a start with parking off. Nine keyed writes (acknowledge, reply, answer, alerts setting, shared chat reply and answer, group, an agent reply by operation id, the member\'s reply) replayed marked replayed after the first parking start, after a restart and after the deletion, and other bodies under used keys were refused. Files on parked chats downloaded intact after every restart, and a 2.7 MB agent reply read back whole. ' +
       'Both gave identical entries, read positions, unread counts, reply rows, order and feed changes.';
   }, ['chat', 'inbox', 'shared-groups', 'enroll']);
+
+  if (!parksByDefault) {
+    setupRows.push({ name: 'SH-10 A Server started without the parking setting parks closed chats', areas: ['chat', 'inbox'],
+      status: 'not_run', detail: 'Inapplicable: closed chats park by default from Server v0.2.105.', duration_ms: 0, evidence: null, stands_in: [] });
+    return;
+  }
+  // A packaged Server started without ATTENTION_SERVER_PARK_CLOSED_CHATS: a closed, fully read chat with a lot of
+  // history stays out of its memory, and still reads back as it did with the opt-out. Parking is invisible to
+  // people and agents, so its memory is what shows it: the same store must come up much smaller.
+  const { ATTENTION_SERVER_PARK_CLOSED_CHATS: _optOut, ...unset } = base;
+  const defaults = { ...unset, ATTENTION_SERVER_PARK_CLOSED_CHATS_AFTER_MS: '0' };
+  const replies = 32;
+  const replyChars = 1000000;
+  await scenario('SH-10 A Server started without the parking setting keeps a closed, fully read chat out of memory, and the chat reads back as it does with parking opted out', async () => {
+    assert.equal(process.env.ATTENTION_SERVER_PARK_CLOSED_CHATS, undefined, 'the journey itself must not set the parking setting');
+    await restart(base);
+    const run = randomBytes(4).toString('hex');
+    const bearer = await signInApp(origin, page);
+    const agent = await connectAgent(origin, page, ports, 'default-park-agent');
+    const app = await browser.newContext({ ignoreHTTPSErrors: true });
+    const ok = async (method, path, data) => {
+      const response = await app.request.fetch(origin + path, { method, data, headers: {
+        authorization: `Bearer ${bearer}`, 'harklight-api-version': '2026-12-12', accept: 'application/json',
+        ...(method !== 'GET' && { 'idempotency-key': randomUUID() }) } });
+      const text = await response.text();
+      assert.equal(response.status(), 200, `${method} ${path}: ${response.status()} ${text.slice(0, 500)}`);
+      return text ? JSON.parse(text) : null;
+    };
+    const agentOk = async (method, path, data) => {
+      const answer = await agent.request(method, path, data);
+      assert.equal(answer.status, 200, `agent ${method} ${path}: ${answer.status} ${JSON.stringify(answer.body).slice(0, 500)}`);
+      return answer.body;
+    };
+    const session = randomUUID();
+    const title = `Long closed chat ${run}`;
+    const id = (await agentOk('POST', '/v2/agent/messages', { sender: 'app:e2e/default-parking', session, message: { title, created_at: Date.now(),
+      message_type: 'request', answer_ui: { schema: 'attention-client.actions/1', actions: [{ id: 'reply', label: 'Reply', kind: 'text' }] } } })).message.item_id;
+    // Each reply is kept inline (under the Server's 2 MiB large-content limit), so the chat's history is held in memory unless it parks.
+    const hashes = [];
+    for (let n = 0; n < replies; n += 1) {
+      const text = `reply ${n} ${randomBytes(replyChars / 2).toString('hex')}`;
+      hashes.push(createHash('sha256').update(text).digest('hex'));
+      await agentOk('POST', `/v2/agent/messages/${id}/replies`, { text });
+    }
+    await ok('POST', `/v2/items/${id}/replies`, { text: 'Thanks, all read' });
+    const view = async () => {
+      const item = (await ok('GET', '/v2/inbox?limit=200')).items.find(i => i.item_id === id);
+      assert.ok(item, `${title} is not in the inbox`);
+      const all = (await ok('GET', `/v2/items/${id}/entries?limit=200`)).entries.slice().sort((a, b) => a.position - b.position);
+      return { entries: all.map(e => [e.author, e.kind, e.text?.length > 10000 ? createHash('sha256').update(e.text).digest('hex') : e.text]),
+        unread: item.chat?.unread_replies ?? 0, closed: item.chat?.closed ?? false, terminal: item.terminal?.state ?? null };
+    };
+    const replyEntries = (await ok('GET', `/v2/items/${id}/entries?limit=200`)).entries.filter(e => e.author === 'origin' && e.kind === 'reply')
+      .sort((a, b) => a.position - b.position);
+    assert.equal(replyEntries.length, replies, 'every agent reply is on the chat');
+    await ok('PUT', `/v2/items/${id}/read-position`, { entry_id: replyEntries.at(-1).entry_id });
+    const item = (await ok('GET', '/v2/inbox?limit=200')).items.find(i => i.item_id === id);
+    await ok('POST', `/v2/items/${id}/answer`, { request_revision: item.request_revision, comment: 'Done' });
+    // The agent confirms the person's turn and the answer, so its copy of the chat can leave memory too.
+    for (let after = 0, more = true; more;) {
+      const batch = await agentOk('GET', `/v2/agent/changes?after=${after}&session=${session}`);
+      for (const c of batch.changes) {
+        if (c.data?.item_id !== id) continue;
+        if (c.kind === 'entry' && c.data.author === 'person') await agentOk('POST', `/v2/agent/messages/${id}/entries/${c.data.entry_id}/receipt`, { outcome: 'handed' });
+        else if (c.kind === 'message' && c.data.terminal) await agentOk('POST', `/v2/agent/messages/${id}/receipt`, { outcome: 'handed' });
+      }
+      more = batch.more; after = batch.rev;
+    }
+    const written = await view();
+    assert.deepEqual(written.entries.filter(e => e[0] === 'origin' && e[1] === 'reply').map(e => e[2]), hashes, 'the replies read back as written');
+    assert.equal(written.unread, 0, 'every agent reply is read');
+    assert.ok(written.terminal, 'the request is answered');
+
+    // The same store, started with parking opted out and then without the setting.
+    await restart(base);
+    const optedOutMiB = serverRssMiB();
+    const optedOut = await view();
+    assert.deepEqual(optedOut, written, 'with parking opted out the chat reads back differently after a restart');
+    await restart(defaults);
+    const defaultMiB = serverRssMiB();
+    const byDefault = await view();
+    assert.deepEqual(byDefault, written, 'started without the parking setting, the closed chat reads back differently');
+    // A person's late reply on the parked chat keeps its history, and so does another start without the setting.
+    await ok('POST', `/v2/items/${id}/replies`, { text: 'One more note' });
+    assert.deepEqual((await view()).entries.slice(0, -1), written.entries, 'a late reply on the parked chat changed its history');
+    await restart(defaults);
+    assert.deepEqual((await view()).entries.slice(0, -1), written.entries, 'after a restart without the setting the chat history changed');
+    const historyMiB = Math.round(replies * replyChars / 1048576);
+    writeFileSync(join(out, 'chat-parking-default.json'), JSON.stringify({ replies, reply_chars: replyChars, opted_out_rss_mib: optedOutMiB, default_rss_mib: defaultMiB }, null, 2));
+    setupRows.at(-1).evidence = 'chat-parking-default.json';
+    // Only about a quarter of the chat's own bytes is asked for, so allocator noise cannot decide the result.
+    assert.ok(optedOutMiB - defaultMiB >= historyMiB / 4,
+      `started without the setting the Server holds ${defaultMiB} MiB, with parking opted out ${optedOutMiB} MiB, for a closed chat of ${historyMiB} MiB: it did not park`);
+    await app.close();
+    return `A closed, fully read chat of ${replies} agent replies (${historyMiB} MiB) read back the same after a start with ATTENTION_SERVER_PARK_CLOSED_CHATS=0 ` +
+      `and after a start without the setting, before and after a late person reply and another restart. Resident memory after start: ${optedOutMiB} MiB opted out, ${defaultMiB} MiB without the setting.`;
+  }, ['chat', 'inbox']);
 }
 
 async function idleExpiryJourney(page, origin, start) {
