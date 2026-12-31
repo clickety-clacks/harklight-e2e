@@ -21,6 +21,12 @@ contracts/api-versions.json.
          on the same state nothing is sent again, the skipped change included (the cursor moved past it). A real
          Server sends no unknown kind, so a proxy in front of the stack's Server relabels two real changes as an unknown kind
          (feed_proxy.py).
+  MV-07  A person's client hangs up while the Server writes a large response (a full read of /v2/changes and
+         /v2/inbox on an account with history): over HTTP/1.1 it closes the connection, over HTTP/2 it cancels
+         the stream. The Server's log has event=harklight_client_api_disconnect with
+         reason=client_closed_before_response_sent, and no harklight_projection_failure and no client_api
+         status=500 for those requests; the next request (a new connection over HTTP/1.1, the next stream on
+         the same connection over HTTP/2) is served. Runs only on the leg with Seen on, as MV-05 and MV-06.
 
 MV-01..MV-04 use the Seen/Acknowledged version (design 5.2), SPLIT below. They apply once the Server under test carries the
 Seen/Acknowledged change (FEATURES); "new" clients are the clients under test declaring SPLIT (the Agent through HARKLIGHT_API_VERSION, the
@@ -51,8 +57,10 @@ MV02 = "MV-02 a baseline client's Seen tap shows as Acknowledged and Seen on a n
 MV03 = "MV-03 a new client's Seen (viewed) reaches another new client and no Agent"
 MV04 = "MV-04 baseline and new push bindings each get their own badge"
 MV06 = "MV-06 the agent CLI skips an unknown live-update kind and keeps listening"
+MV07 = "MV-07 a client that hangs up mid-response is logged as a disconnect, with no projection failure or 500"
+MV07_ITEMS = 120
 JOURNEYS = [(MV01, [AREA, "feed"]), (MV02, [AREA, "inbox"]), (MV03, [AREA, "inbox", "feed"]), (MV04, [AREA, "push"]),
-            (MV05, [AREA]), (MV06, [AREA, "feed"])]
+            (MV05, [AREA]), (MV06, [AREA, "feed"]), (MV07, [AREA, "feed", "inbox"])]
 
 # What each journey needs from the builds under test. `first_release` is the first published release that
 # carries the feature (set it when that release ships; null until then); `path` (and `contains`) is how its
@@ -66,10 +74,14 @@ FEATURES = {
                                "path": "src/v2.rs", "contains": "HARKLIGHT_API_VERSION"},
     "agent-skips-unknown-kinds": {"part": "agent", "repository": "harklight-agent", "first_release": "0.2.20",
                                   "path": "src/v2/feed.rs", "contains": "skipped unknown live-update kind"},
+    "server-client-disconnect": {"part": "server", "repository": "harklight-server", "first_release": None,
+                                 "path": "lib/attention_server/client_api/router.ex",
+                                 "contains": "harklight_client_api_disconnect"},
 }
 NEEDS = {MV01: ["server-seen-acknowledged", "agent-declares-version"], MV02: ["server-seen-acknowledged"],
          MV03: ["server-seen-acknowledged", "agent-declares-version"], MV04: ["server-seen-acknowledged"],
-         MV05: ["server-api-versions"], MV06: ["agent-skips-unknown-kinds"]}
+         MV05: ["server-api-versions"], MV06: ["agent-skips-unknown-kinds"],
+         MV07: ["server-client-disconnect"]}
 
 a = c2.options()
 chosen = [(n, areas) for n, areas in JOURNEYS if any(c2.selected(a.select, x) for x in areas)]
@@ -333,6 +345,174 @@ def mv06(row):
             if r and r.proc.poll() is None:
                 r.stop()
         proxy.close()
+    return checks, None
+
+
+def mv07(row):
+    """A client that hangs up while the Server writes a large response, over HTTP/1.1 and HTTP/2."""
+    import struct, uuid
+    checks = []
+
+    def check(ok, detail):
+        checks.append({"pass": bool(ok), "detail": detail})
+
+    phone, bot = Client("mv-phone"), Client("mv-bot")
+    server_log = json.load(open(stack_file))["servers"]["main"]["log"]
+    # Enough history that a full-sync page is large and takes the Server a moment to build and write.
+    session, stamp = str(uuid.uuid4()), str(time.time_ns())
+    filler = " ".join(f"history{n % 97} cursor{n % 89}" for n in range(220))
+    sent = 0
+    for n in range(MV07_ITEMS):
+        st, _, _ = bot.request("POST", "/v2/agent/messages", body={
+            "sender": "app:e2e/mixed-version", "session": session,
+            "message": {"title": f"MV-07 history {stamp} {n}", "body": filler}})
+        sent += st in (200, 201)
+    check(sent == MV07_ITEMS, f"the agent seeded {sent}/{MV07_ITEMS} messages of history")
+    st, _, page = phone.request("GET", "/v2/changes?after=0")
+    size = len(json.dumps(page or {}))
+    check(st == 200, f"a full read of /v2/changes answered {st} ({size} bytes)")
+
+    def tls(alpn):
+        ctx = ssl.create_default_context(cafile=srv["ca_file"])
+        ident = identity("mv-phone")["env"]["HARKLIGHT_IDENTITY_DIR"]
+        ctx.load_cert_chain(os.path.join(ident, "identity.pem"), os.path.join(ident, "identity.key"))
+        ctx.set_alpn_protocols([alpn])
+        s = ctx.wrap_socket(socket.create_connection((phone.host, phone.port), 30), server_hostname=phone.sni)
+        if s.selected_alpn_protocol() != alpn:
+            check(False, f"the Server did not agree to {alpn} (got {s.selected_alpn_protocol()!r})")
+        return s
+
+    def log_offset():
+        try:
+            return os.path.getsize(server_log)
+        except OSError:
+            return 0
+
+    def log_since(offset, wait_for=None, seconds=5):
+        end = time.time() + seconds
+        while True:
+            with open(server_log, "rb") as f:
+                f.seek(offset)
+                text = f.read().decode("utf-8", "replace")
+            if wait_for is None or wait_for in text or time.time() > end:
+                return text
+            time.sleep(0.2)
+
+    def judge(label, text):
+        """What the Server logged for hang-ups: (disconnects seen, failures and 500s that must not be there)."""
+        lines = text.splitlines()
+        disconnects = [l for l in lines if "event=harklight_client_api_disconnect" in l]
+        bad = [l for l in lines if "event=harklight_projection_failure" in l
+               or ("event=harklight_client_api " in l and "status=500" in l)]
+        say(f"MV-07 {label} server log:\n" + "\n".join(l for l in lines if "harklight_client_api" in l or "projection" in l))
+        return disconnects, bad
+
+    # The client hangs up just after its request, at a few points in the Server's work; at least one lands
+    # while the response is being written. Any attempt that finished first is an ordinary 200.
+    delays = (0, 0.002, 0.01, 0.03, 0.08, 0)
+
+    def h1_attempt(path, delay):
+        s = tls("http/1.1")
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: {phone.sni}\r\nAccept: application/json\r\n\r\n".encode())
+        if delay:
+            time.sleep(delay)
+        s.close()
+
+    def h2_frame(kind, flags, stream, payload=b""):
+        return struct.pack(">I", len(payload))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + payload
+
+    def hpack(headers):
+        def length(n):  # HPACK integer with a 7-bit prefix, no Huffman
+            if n < 127:
+                return bytes([n])
+            out, n = bytearray([127]), n - 127
+            while n >= 128:
+                out.append((n & 127) | 128)
+                n >>= 7
+            return bytes(out + bytearray([n]))
+        block = b""
+        for name, value in headers:  # literal header field without indexing, new name
+            block += b"\x00" + length(len(name)) + name.encode() + length(len(value)) + value.encode()
+        return block
+
+    def h2_get(stream, path):
+        return h2_frame(0x1, 0x5, stream, hpack([(":method", "GET"), (":scheme", "https"), (":path", path),
+                                                (":authority", phone.sni), ("accept", "application/json")]))
+
+    def h2_read(s, stream, seconds=15):
+        """Frames until `stream` ends: (status line seen, body bytes, goaway)."""
+        s.settimeout(seconds)
+        buf, status, body, goaway = b"", None, b"", False
+        end = time.time() + seconds
+        while time.time() < end:
+            while len(buf) >= 9:
+                n = int.from_bytes(buf[:3], "big")
+                if len(buf) < 9 + n:
+                    break
+                kind, flags, sid, payload = buf[3], buf[4], int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF, buf[9:9 + n]
+                buf = buf[9 + n:]
+                if kind == 0x4 and not flags & 0x1:
+                    s.sendall(h2_frame(0x4, 0x1, 0))  # acknowledge the Server's settings
+                elif kind == 0x7:
+                    goaway = True
+                elif sid == stream and kind == 0x1:
+                    status = "200" if payload[:1] == b"\x88" or b"200" in payload[:8] else payload[:8].hex()
+                elif sid == stream and kind == 0x0:
+                    body += payload
+                if sid == stream and kind in (0x0, 0x1) and flags & 0x1:
+                    return status, body, goaway
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        return status, body, goaway
+
+    # HTTP/1.1: hang up on full-sync and inbox reads, then the next request is served.
+    offset = log_offset()
+    for path in ("/v2/changes?after=0", "/v2/inbox?limit=200"):
+        for delay in delays:
+            h1_attempt(path, delay)
+            time.sleep(0.3)
+    st, _, me = phone.request("GET", "/v2/me")
+    check(st == 200 and isinstance(me, dict), f"HTTP/1.1: the next request after the hang-ups answered {st}")
+    disconnects, bad = judge("HTTP/1.1", log_since(offset, "event=harklight_client_api_disconnect"))
+    check(disconnects, "HTTP/1.1: the Server logged harklight_client_api_disconnect for a client that hung up mid-response")
+    check(all("reason=client_closed_before_response_sent" in l for l in disconnects),
+          f"HTTP/1.1: each disconnect says reason=client_closed_before_response_sent: {disconnects[:3]}")
+    check(not bad, f"HTTP/1.1: no projection failure and no status=500 for the hang-ups: {bad[:3]}")
+
+    # HTTP/2: cancel the stream (RST_STREAM CANCEL) mid-response, then the same connection serves the next stream.
+    offset, unserved = log_offset(), []
+    for path in ("/v2/changes?after=0", "/v2/inbox?limit=200"):
+        for delay in delays:
+            s = tls("h2")
+            try:
+                s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(0x4, 0x0, 0) + h2_get(1, path))
+                if delay:
+                    time.sleep(delay)
+                s.sendall(h2_frame(0x3, 0x0, 1, struct.pack(">I", 0x8)))
+                s.sendall(h2_get(3, "/v2/me"))
+                status, body, goaway = h2_read(s, 3)
+                try:
+                    parsed = json.loads(body) if body else None
+                except ValueError:
+                    parsed = None
+                if not (status == "200" and isinstance(parsed, dict) and not goaway):
+                    unserved.append(f"{path} (delay {delay}s): status {status!r}, goaway={goaway}, body {body[:200]!r}")
+            finally:
+                s.close()
+            time.sleep(0.3)
+    check(not unserved, f"HTTP/2: each connection served the next stream after the cancelled one: {unserved[:3]}")
+    disconnects, bad = judge("HTTP/2", log_since(offset, "event=harklight_client_api_disconnect"))
+    check(disconnects, "HTTP/2: the Server logged harklight_client_api_disconnect for a cancelled stream mid-response")
+    check(all("reason=client_closed_before_response_sent" in l for l in disconnects),
+          f"HTTP/2: each disconnect says reason=client_closed_before_response_sent: {disconnects[:3]}")
+    check(not bad, f"HTTP/2: no projection failure and no status=500 for the cancelled streams: {bad[:3]}")
+    st, _, _ = phone.request("GET", "/v2/changes?after=0")
+    check(st == 200, f"afterwards a full read of /v2/changes still answers {st}")
     return checks, None
 
 
@@ -656,11 +836,11 @@ for kind, name, extra in enrolments:
         sys.exit(res.finish())
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-FUNCS = {MV01: mv01, MV02: mv02, MV03: mv03, MV04: mv04, MV05: mv05, MV06: mv06}
+FUNCS = {MV01: mv01, MV02: mv02, MV03: mv03, MV04: mv04, MV05: mv05, MV06: mv06, MV07: mv07}
 skipped = []
 for r in res.doc["operations"]:
     reason = next((why for why in (carries(f) for f in NEEDS.get(r["name"], [])) if why), None)
-    if not reason and not SEEN_ON and r["name"] in (MV05, MV06):
+    if not reason and not SEEN_ON and r["name"] in (MV05, MV06, MV07):
         reason = "it does not depend on Seen (viewed); the mixed-version leg runs it"
     if reason:
         skipped.append((r["name"], reason))
