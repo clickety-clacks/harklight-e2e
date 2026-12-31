@@ -494,7 +494,10 @@ def mv07(row):
         for delay in delays:
             s = tls("h2")
             try:
-                s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(0x4, 0x0, 0) + h2_get(1, path))
+                # Open the connection flow-control window: bytes the Server wrote on the cancelled stream still
+                # count against it, and this client never sends WINDOW_UPDATE as it reads.
+                s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(0x4, 0x0, 0)
+                          + h2_frame(0x8, 0x0, 0, struct.pack(">I", 0x7FFFFFFF - 65535)) + h2_get(1, path))
                 if delay:
                     time.sleep(delay)
                 s.sendall(h2_frame(0x3, 0x0, 1, struct.pack(">I", 0x8)))
