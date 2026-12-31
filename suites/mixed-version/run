@@ -365,7 +365,8 @@ def mv07(row):
     for n in range(MV07_ITEMS):
         st, _, _ = bot.request("POST", "/v2/agent/messages", body={
             "sender": "app:e2e/mixed-version", "session": session,
-            "message": {"title": f"MV-07 history {stamp} {n}", "body": filler}})
+            "message": {"title": f"MV-07 history {stamp} {n}", "body": filler,
+                        "created_at": int(time.time() * 1000)}})
         sent += st in (200, 201)
     check(sent == MV07_ITEMS, f"the agent seeded {sent}/{MV07_ITEMS} messages of history")
     st, _, page = phone.request("GET", "/v2/changes?after=0")
@@ -456,7 +457,10 @@ def mv07(row):
                 elif kind == 0x7:
                     goaway = True
                 elif sid == stream and kind == 0x1:
-                    status = "200" if payload[:1] == b"\x88" or b"200" in payload[:8] else payload[:8].hex()
+                    block = payload
+                    while block[:1] and 0x20 <= block[0] < 0x40:  # skip HPACK dynamic table size updates
+                        block = block[1:] if block[0] < 0x3F else block[1:].lstrip(bytes(range(0x80, 0x100)))[1:]
+                    status = "200" if block[:1] == b"\x88" or b"200" in block[:8] else payload[:8].hex()
                 elif sid == stream and kind == 0x0:
                     body += payload
                 if sid == stream and kind in (0x0, 0x1) and flags & 0x1:
