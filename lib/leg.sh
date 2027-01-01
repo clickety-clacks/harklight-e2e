@@ -264,6 +264,15 @@ if [[ $(L suite) == agent && -n $keys && -f $keys/.credentials.json ]] && comman
   fi
 fi
 
+# 5c. The Agent suite's Check A machine-name journey (IN-01f) reads the organisation's machine names from a
+#     private file: $TB_E2E_KEYS/check-a-hosts, one name per line. The names never enter this public repository.
+private_env=()
+if [[ $(L suite) == agent && -n ${TB_E2E_KEYS:-} && -f $TB_E2E_KEYS/check-a-hosts ]]; then
+  private_env=(HARKLIGHT_E2E_PRIVATE_HOSTS="$TB_E2E_KEYS/check-a-hosts")
+elif [[ $(L suite) == agent ]]; then
+  leg_note=${leg_note:+$leg_note; }"IN-01f did not run: the runner has no private machine-name file (\$TB_E2E_KEYS/check-a-hosts)"
+fi
+
 # 6. Run the suite, if its repository has one yet. An adapter leg runs suites/<adapter>/run from this
 #    repository inside the checked-out repository of the existing check.
 stage="suite"
@@ -287,7 +296,7 @@ else
       HARKLIGHT_E2E_UPGRADE_SERVER_PACKAGE=$upgrade_server_pkg HARKLIGHT_E2E_UPGRADE_WEB_DIST=${upgrade_web_dist:-} HARKLIGHT_E2E_WEB_DIST=${web_dist:-} \
       HARKLIGHT_E2E_FOCUS_URL_SHOW=$url_show \
       HARKLIGHT_E2E_PREVIOUS_APP_COMMIT=$(L 'previous_app?.commit') HARKLIGHT_E2E_BASELINE_AGENT=$baseline_bin \
-      env ${claude_env[@]+"${claude_env[@]}"} "$runner" --stack "$root/stack.json" --select "$(q "t.legs.find(l=>l.leg===\"$leg\").select ?? t.suite_select")" --out "$out/result" ) \
+      env ${claude_env[@]+"${claude_env[@]}"} ${private_env[@]+"${private_env[@]}"} "$runner" --stack "$root/stack.json" --select "$(q "t.legs.find(l=>l.leg===\"$leg\").select ?? t.suite_select")" --out "$out/result" ) \
     >"$out/logs/suite.log" 2>&1
   exit_code=$?
   if [[ ! -f $out/result/result.json ]]; then status=error detail="the suite exited $exit_code without writing result.json"
