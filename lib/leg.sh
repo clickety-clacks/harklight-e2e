@@ -264,11 +264,12 @@ if [[ $(L suite) == agent && -n $keys && -f $keys/.credentials.json ]] && comman
   fi
 fi
 
-# 5c. The Agent suite's Check A machine-name journey (IN-01f) reads the organisation's machine names from a
-#     private file: $TB_E2E_KEYS/check-a-hosts, one name per line. The names never enter this public repository.
+# 5c. The Check A machine-name journeys (the Agent suite's IN-01f, the upgrade adapter's UP-06) read the
+#     organisation's machine names from one private file: $TB_E2E_KEYS/check-a-hosts, one name per line.
+#     The names never enter this public repository.
 private_env=()
-if [[ $(L suite) == agent && -n ${TB_E2E_KEYS:-} && -f $TB_E2E_KEYS/check-a-hosts ]]; then
-  private_env=(HARKLIGHT_E2E_PRIVATE_HOSTS="$TB_E2E_KEYS/check-a-hosts")
+if [[ -n ${TB_E2E_KEYS:-} && -f $TB_E2E_KEYS/check-a-hosts ]]; then
+  private_env=(HARKLIGHT_E2E_PRIVATE_HOSTS="$TB_E2E_KEYS/check-a-hosts" HARKLIGHT_E2E_PRIVATE_HOST_NAMES="$TB_E2E_KEYS/check-a-hosts")
 elif [[ $(L suite) == agent ]]; then
   leg_note=${leg_note:+$leg_note; }"IN-01f did not run: the runner has no private machine-name file (\$TB_E2E_KEYS/check-a-hosts)"
 fi
