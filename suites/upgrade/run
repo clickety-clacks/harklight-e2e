@@ -13,7 +13,9 @@ publish may use it (scripts/verify_customer_boundary.py). UP-03 and UP-04 call t
 unchanged on the exact package under test: its receipt must be clean and bound to that package's
 SHA-256 and source commit, and the publish step must accept it; the same package with a planted
 internal reference must be blocked, and the publish step must refuse both the blocked receipt and a
-clean receipt presented with the changed package.
+clean receipt presented with the changed package. UP-05 follows publication's notes step: the
+candidate version's notes, with a compatibility line appended as publish appends one, pass Check A
+as the final publication notes; the same notes with a planted private address are blocked.
 """
 import hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -37,11 +39,16 @@ UP1 = "UP-01 Server store upgrade 0.1.49 -> 0.2.16 -> candidate keeps the histor
 UP2 = "UP-02 Web shows the upgraded history: Inbox, Replied answer and Chat"
 UP3 = "UP-03 Check A: the exact candidate's receipt is clean, bound to its package SHA-256 and source commit, and accepted at publish"
 UP4 = "UP-04 Check A: a candidate with a planted internal reference is blocked, and publish refuses it"
+UP5 = "UP-05 Check A: the final publication notes pass, and notes with a planted private address are blocked"
 CHECK_A = "scripts/verify_customer_boundary.py"
+# The publication notes step (the `notes` command and --publication-notes) came after Check A itself.
+NOTES_STEP = os.path.exists(CHECK_A) and "--publication-notes" in open(CHECK_A).read()
 rows = [c2.row(UP1, ["upgrade"]), c2.row(UP2, ["upgrade"])]
 # Check A ships with the Server; a Server under test from before it has none, and says so in the note.
 if os.path.exists(CHECK_A):
     rows += [c2.row(UP3, ["upgrade"]), c2.row(UP4, ["upgrade"])]
+    if NOTES_STEP:
+        rows.append(c2.row(UP5, ["upgrade"]))
 res = c2.Result(a, "upgrade", {"server": server.get("version")}, {"main": {"version": server.get("version"),
                 "package_sha256": None, "source_commit": None}}, rows)
 if not os.path.exists(CHECK_A):
@@ -86,12 +93,12 @@ def sha256(path):
     return h.hexdigest()
 
 
-def check_a(command, directory, version, commit, notes):
+def check_a(command, directory, version, commit, notes, *extra):
     """Run the Server's own Check A command; return (exit status, last output line)."""
     with open(log, "a") as f:
-        f.write(f"$ {CHECK_A} {command} --directory {directory}\n")
+        f.write(f"$ {CHECK_A} {command} --directory {directory} {' '.join(extra)}\n")
     p = subprocess.run([sys.executable, CHECK_A, command, "--directory", directory, "--version", version,
-                        "--source-commit", commit, "--notes", notes], capture_output=True, text=True)
+                        "--source-commit", commit, "--notes", notes, *extra], capture_output=True, text=True)
     with open(log, "a") as f:
         f.write(p.stdout + p.stderr)
     lines = [l for l in (p.stdout + p.stderr).splitlines() if l.strip()]
@@ -215,6 +222,60 @@ def run_check_a():
     up4.update(status="fail" if problems else "pass", duration_ms=ms, evidence="evidence/check-a/",
                detail="; ".join(problems) if problems else
                "planted reference blocked; publish refused the blocked receipt and the swapped package")
+    if NOTES_STEP:
+        publication_notes(package, name, version, commit, notes, checked)
+
+
+def publication_notes(package, name, version, commit, notes, checked):
+    """UP-05: publish writes the version's notes, appends its compatibility line, and Check A reads the result."""
+    up5 = rows[4]
+    started = time.time()
+    problems = []
+    final = os.path.join(checked, "notes-clean")
+    os.makedirs(final)
+    shutil.copy(package, os.path.join(final, name))
+    code, last = check_a("notes", final, version, commit, notes)
+    written = os.path.join(final, "release-notes.md")
+    if code != 0 or not os.path.exists(written):
+        up5.update(status="fail", detail=f"the notes step wrote no publication notes (exit {code}): {last}")
+        return
+    text = open(written).read()
+    sections = re.findall(r"^# Harklight Server v(\S+)", text, re.M)
+    if sections != [version]:
+        problems.append(f"publication notes hold sections {sections}, not only {version}")
+    with open(written, "a") as f:
+        f.write("\n\nCompatibility: checked with the current and previous Harklight Agent releases.\n")
+    code, last = check_a("check", final, version, commit, written, "--publication-notes")
+    receipt_path = os.path.join(final, "customer-boundary-a.json")
+    receipt = json.load(open(receipt_path)) if os.path.exists(receipt_path) else {}
+    if receipt:
+        shutil.copy(receipt_path, os.path.join(evidence, "check-a", "publication-notes-receipt.json"))
+    if code != 0 or receipt.get("clean") is not True:
+        blocking = [f"{r['file']}: {r['quote']}" for r in receipt.get("findings", []) if not r.get("allowlisted")]
+        problems.append(f"Check A blocked the clean final notes (exit {code}): " + "; ".join(blocking[:3] or [last]))
+    # The same final notes with a bare private address planted after the compatibility line.
+    planted_address = "100.64.0.7"
+    bad = os.path.join(checked, "notes-planted")
+    os.makedirs(bad)
+    shutil.copy(package, os.path.join(bad, name))
+    bad_notes = os.path.join(bad, "release-notes.md")
+    with open(bad_notes, "w") as f:
+        f.write(open(written).read() + f"\nStaging mirror for this release: {planted_address}\n")
+    code, last = check_a("check", bad, version, commit, bad_notes, "--publication-notes")
+    receipt_path = os.path.join(bad, "customer-boundary-a.json")
+    blocked = json.load(open(receipt_path)) if os.path.exists(receipt_path) else None
+    if blocked is None:
+        problems.append(f"Check A wrote no receipt for the planted notes (exit {code}): {last}")
+    else:
+        shutil.copy(receipt_path, os.path.join(evidence, "check-a", "publication-notes-planted-receipt.json"))
+        if code == 0 or blocked.get("clean") is not False:
+            problems.append(f"Check A passed final notes carrying {planted_address} (exit {code})")
+        elif not any(r.get("file") == "release/notes.md" and planted_address in r.get("quote", "")
+                     and not r.get("allowlisted") for r in blocked.get("findings", [])):
+            problems.append(f"Check A did not report {planted_address} in the publication notes")
+    up5.update(status="fail" if problems else "pass", duration_ms=int((time.time() - started) * 1000),
+               evidence="evidence/check-a/", detail="; ".join(problems) if problems else
+               "final notes with the compatibility line clean; planted private address blocked")
 
 
 if os.path.exists(CHECK_A):
