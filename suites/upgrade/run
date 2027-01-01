@@ -16,6 +16,14 @@ internal reference must be blocked, and the publish step must refuse both the bl
 clean receipt presented with the changed package. UP-05 follows publication's notes step: the
 candidate version's notes, with a compatibility line appended as publish appends one, pass Check A
 as the final publication notes; the same notes with a planted private address are blocked.
+
+UP-06 plants the organization's machine names in the exact package's customer guide and requires
+Check A to block it, reporting every name. This repository is public, so the names never appear in
+it: the runner supplies them in HARKLIGHT_E2E_PRIVATE_HOST_NAMES, the path of a private file with one
+machine name per line (blank lines and lines starting with # are skipped). The row exists only when
+that file is supplied, and says so in the result's note otherwise. Its Check A output and receipt
+stay in the run's scratch folder, never in the log or evidence, and its detail counts names rather
+than quoting them.
 """
 import hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -40,19 +48,29 @@ UP2 = "UP-02 Web shows the upgraded history: Inbox, Replied answer and Chat"
 UP3 = "UP-03 Check A: the exact candidate's receipt is clean, bound to its package SHA-256 and source commit, and accepted at publish"
 UP4 = "UP-04 Check A: a candidate with a planted internal reference is blocked, and publish refuses it"
 UP5 = "UP-05 Check A: the final publication notes pass, and notes with a planted private address are blocked"
+UP6 = "UP-06 Check A: a candidate with the organization's machine names planted in it is blocked, each name reported"
 CHECK_A = "scripts/verify_customer_boundary.py"
 # The publication notes step (the `notes` command and --publication-notes) came after Check A itself.
 NOTES_STEP = os.path.exists(CHECK_A) and "--publication-notes" in open(CHECK_A).read()
+# The machine names come only from a private runner input (UP-06); never write them to the log, evidence or result.
+HOST_NAMES_FILE = os.environ.get("HARKLIGHT_E2E_PRIVATE_HOST_NAMES", "")
+HOST_NAMES = []
+if HOST_NAMES_FILE and os.path.isfile(HOST_NAMES_FILE):
+    HOST_NAMES = [l.strip() for l in open(HOST_NAMES_FILE) if l.strip() and not l.strip().startswith("#")]
 rows = [c2.row(UP1, ["upgrade"]), c2.row(UP2, ["upgrade"])]
 # Check A ships with the Server; a Server under test from before it has none, and says so in the note.
 if os.path.exists(CHECK_A):
     rows += [c2.row(UP3, ["upgrade"]), c2.row(UP4, ["upgrade"])]
     if NOTES_STEP:
         rows.append(c2.row(UP5, ["upgrade"]))
+    if HOST_NAMES:
+        rows.append(c2.row(UP6, ["upgrade"]))
 res = c2.Result(a, "upgrade", {"server": server.get("version")}, {"main": {"version": server.get("version"),
                 "package_sha256": None, "source_commit": None}}, rows)
 if not os.path.exists(CHECK_A):
     res.doc["note"] = f"UP-03 and UP-04 not run: the Server under test has no Check A ({CHECK_A})"
+elif not HOST_NAMES:
+    res.doc["note"] = "UP-06 not run: the runner supplied no private machine-name file (HARKLIGHT_E2E_PRIVATE_HOST_NAMES)"
 
 
 def stop(detail):
@@ -93,14 +111,18 @@ def sha256(path):
     return h.hexdigest()
 
 
-def check_a(command, directory, version, commit, notes, *extra):
-    """Run the Server's own Check A command; return (exit status, last output line)."""
+def check_a(command, directory, version, commit, notes, *extra, private_log=None):
+    """Run the Server's own Check A command; return (exit status, last output line).
+
+    Output that can quote private input goes to private_log, in the scratch folder, instead of the run's log."""
     with open(log, "a") as f:
         f.write(f"$ {CHECK_A} {command} --directory {directory} {' '.join(extra)}\n")
     p = subprocess.run([sys.executable, CHECK_A, command, "--directory", directory, "--version", version,
                         "--source-commit", commit, "--notes", notes, *extra], capture_output=True, text=True)
-    with open(log, "a") as f:
+    with open(private_log or log, "a") as f:
         f.write(p.stdout + p.stderr)
+    if private_log:
+        return p.returncode, f"exit {p.returncode}; output kept private"
     lines = [l for l in (p.stdout + p.stderr).splitlines() if l.strip()]
     return p.returncode, lines[-1] if lines else ""
 
@@ -222,8 +244,50 @@ def run_check_a():
     up4.update(status="fail" if problems else "pass", duration_ms=ms, evidence="evidence/check-a/",
                detail="; ".join(problems) if problems else
                "planted reference blocked; publish refused the blocked receipt and the swapped package")
+    if HOST_NAMES:
+        machine_names(package, name, top, version, commit, notes, checked)
     if NOTES_STEP:
         publication_notes(package, name, version, commit, notes, checked)
+
+
+def machine_names(package, name, top, version, commit, notes, checked):
+    """UP-06: the exact package with each private machine name planted in its customer guide is blocked."""
+    up6 = next(r for r in rows if r["name"] == UP6)
+    started = time.time()
+    tree = os.path.join(checked, "hosts-tree")
+    os.makedirs(tree)
+    with tarfile.open(package) as t:
+        t.extractall(tree, filter="tar")
+    # Whole tokens in the forms a guide would use them; alternate the case, since matching ignores it.
+    with open(os.path.join(tree, top, "SELF_HOST.md"), "a") as f:
+        f.write("\n\n")
+        for i, host in enumerate(HOST_NAMES):
+            shown = host.upper() if i % 2 else host.capitalize()
+            f.write(f"Build machine {i + 1}: ssh deploy@{shown}.local, or open {shown} in the runner list.\n")
+    planted = os.path.join(checked, "hosts-planted")
+    os.makedirs(planted)
+    if c2.sh(["tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", "-czf",
+              os.path.join(planted, name), "-C", tree, top], log):
+        up6.update(status="fail", detail="could not repack the candidate with the machine names planted")
+        return
+    code, last = check_a("check", planted, version, commit, notes, private_log=os.path.join(checked, "hosts-check-a.log"))
+    receipt_path = os.path.join(planted, "customer-boundary-a.json")
+    receipt = json.load(open(receipt_path)) if os.path.exists(receipt_path) else None
+    problems = []
+    if receipt is None:
+        problems.append(f"Check A wrote no receipt for the candidate with machine names planted ({last})")
+    else:
+        if code == 0 or receipt.get("clean") is not False:
+            problems.append(f"Check A passed the candidate with machine names planted (exit {code})")
+        quoted = {r.get("quote", "").lower() for r in receipt.get("findings", [])
+                  if r.get("file") == "SELF_HOST.md" and not r.get("allowlisted")}
+        missed = [i + 1 for i, host in enumerate(HOST_NAMES) if host.lower() not in quoted]
+        if missed:
+            problems.append(f"Check A did not report {len(missed)} of {len(HOST_NAMES)} planted machine names "
+                            f"(names numbered {', '.join(map(str, missed))} in the private file) in SELF_HOST.md")
+    up6.update(status="fail" if problems else "pass", duration_ms=int((time.time() - started) * 1000),
+               detail="; ".join(problems) if problems else
+               f"all {len(HOST_NAMES)} planted machine names reported; the candidate is blocked")
 
 
 def publication_notes(package, name, version, commit, notes, checked):
