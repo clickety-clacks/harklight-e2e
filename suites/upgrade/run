@@ -7,8 +7,17 @@ published 0.1.49 is seeded, upgraded through 0.2.16 to the Server under test, it
 checked, and the Web bundled in that Server reads the upgraded history in Chromium. The fixture brings
 up its own Server, so the runner starts no stack for this leg. Needs a GitHub Linux runner (sudo,
 systemd-run) and the environment the runner passes (HARKLIGHT_E2E_*).
+
+The same history workflow runs customer-reference Check A on the exact candidate archive before a
+publish may use it (scripts/verify_customer_boundary.py). UP-03 and UP-04 call that checkout's script
+unchanged on the exact package under test: its receipt must be clean and bound to that package's
+SHA-256 and source commit, and the publish step must accept it; the same package with a planted
+internal reference must be blocked, and the publish step must refuse both the blocked receipt and a
+clean receipt presented with the changed package. UP-05 follows publication's notes step: the
+candidate version's notes, with a compatibility line appended as publish appends one, pass Check A
+as the final publication notes; the same notes with a planted private address are blocked.
 """
-import json, os, shutil, subprocess, sys, tarfile, time
+import hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import c2
 
@@ -28,9 +37,22 @@ evidence = os.path.join(a.out, "evidence")
 
 UP1 = "UP-01 Server store upgrade 0.1.49 -> 0.2.16 -> candidate keeps the history (inventory)"
 UP2 = "UP-02 Web shows the upgraded history: Inbox, Replied answer and Chat"
+UP3 = "UP-03 Check A: the exact candidate's receipt is clean, bound to its package SHA-256 and source commit, and accepted at publish"
+UP4 = "UP-04 Check A: a candidate with a planted internal reference is blocked, and publish refuses it"
+UP5 = "UP-05 Check A: the final publication notes pass, and notes with a planted private address are blocked"
+CHECK_A = "scripts/verify_customer_boundary.py"
+# The publication notes step (the `notes` command and --publication-notes) came after Check A itself.
+NOTES_STEP = os.path.exists(CHECK_A) and "--publication-notes" in open(CHECK_A).read()
 rows = [c2.row(UP1, ["upgrade"]), c2.row(UP2, ["upgrade"])]
+# Check A ships with the Server; a Server under test from before it has none, and says so in the note.
+if os.path.exists(CHECK_A):
+    rows += [c2.row(UP3, ["upgrade"]), c2.row(UP4, ["upgrade"])]
+    if NOTES_STEP:
+        rows.append(c2.row(UP5, ["upgrade"]))
 res = c2.Result(a, "upgrade", {"server": server.get("version")}, {"main": {"version": server.get("version"),
                 "package_sha256": None, "source_commit": None}}, rows)
+if not os.path.exists(CHECK_A):
+    res.doc["note"] = f"UP-03 and UP-04 not run: the Server under test has no Check A ({CHECK_A})"
 
 
 def stop(detail):
@@ -61,6 +83,209 @@ for name in os.listdir(packages):
             if line.startswith("source_commit="):
                 res.doc["servers"]["main"]["source_commit"] = line.split("=", 1)[1].strip()
 res.write()
+
+# Check A on the exact candidate (UP-03, UP-04), before the history check, which does not depend on it.
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def check_a(command, directory, version, commit, notes, *extra):
+    """Run the Server's own Check A command; return (exit status, last output line)."""
+    with open(log, "a") as f:
+        f.write(f"$ {CHECK_A} {command} --directory {directory} {' '.join(extra)}\n")
+    p = subprocess.run([sys.executable, CHECK_A, command, "--directory", directory, "--version", version,
+                        "--source-commit", commit, "--notes", notes, *extra], capture_output=True, text=True)
+    with open(log, "a") as f:
+        f.write(p.stdout + p.stderr)
+    lines = [l for l in (p.stdout + p.stderr).splitlines() if l.strip()]
+    return p.returncode, lines[-1] if lines else ""
+
+
+def run_check_a():
+    up3, up4 = rows[2], rows[3]
+    package = os.environ["HARKLIGHT_E2E_SERVER_PACKAGE"]
+    info = {}
+    with tarfile.open(package) as t:
+        member = next(m for m in t.getmembers() if m.name.count("/") == 1 and m.name.endswith("/BUILD_INFO"))
+        top = member.name.split("/")[0]
+        for line in t.extractfile(member).read().decode().splitlines():
+            if "=" in line:
+                info.setdefault(line.split("=", 1)[0], line.split("=", 1)[1])
+    version, commit = info.get("version", ""), info.get("source_commit", "")
+    if not version or not commit:
+        up3["detail"] = up4["detail"] = "the candidate's BUILD_INFO names no version or source commit"
+        up3["status"] = up4["status"] = "fail"
+        return
+    name = f"harklight-server-{version}-linux-x86_64.tar.gz"
+    checked = os.path.join(work, "check-a")
+    # The release notes are the ones this Server checkout ships for its version, as the history workflow reads them.
+    notes = os.path.abspath("RELEASE_NOTES.md")
+    if not os.path.exists(notes) or f"# Harklight Server v{version}\n" not in open(notes).read():
+        up3.update(status="fail", detail=f"RELEASE_NOTES.md has no section for {version}")
+        up4["detail"] = "not reached: " + up3["detail"]
+        return
+    os.makedirs(os.path.join(evidence, "check-a"), exist_ok=True)
+
+    # UP-03: the exact package is clean, its receipt names it, the history proof binds it, publish accepts it.
+    started = time.time()
+    clean = os.path.join(checked, "clean")
+    os.makedirs(clean)
+    shutil.copy(package, os.path.join(clean, name))
+    digest = sha256(os.path.join(clean, name))
+    code, last = check_a("check", clean, version, commit, notes)
+    receipt_path = os.path.join(clean, "customer-boundary-a.json")
+    receipt = json.load(open(receipt_path)) if os.path.exists(receipt_path) else None
+    if receipt is not None:
+        shutil.copy(receipt_path, os.path.join(evidence, "check-a", "clean-receipt.json"))
+    problem = None
+    if receipt is None:
+        problem = f"Check A wrote no receipt (exit {code}): {last}"
+    elif code != 0 or receipt.get("clean") is not True:
+        blocking = [f"{r['file']}: {r['reason']}" for r in receipt.get("findings", []) if not r.get("allowlisted")]
+        problem = f"Check A blocked the candidate (exit {code}): " + "; ".join(blocking[:3] + receipt.get("errors", [])[:1])
+    elif (receipt.get("package_sha256"), receipt.get("source_commit"), receipt.get("version")) != (digest, commit, version):
+        problem = "the receipt does not name the exact candidate: " + json.dumps(
+            {k: receipt.get(k) for k in ("package_sha256", "source_commit", "version")})
+    else:
+        # The history proof names the package it tested; bind records the receipt's digest in it.
+        json.dump({"package_sha256": digest}, open(os.path.join(clean, "history-proof.json"), "w"))
+        code, last = check_a("bind", clean, version, commit, notes)
+        proof = json.load(open(os.path.join(clean, "history-proof.json")))
+        if code != 0 or proof.get("customer_boundary_a_sha256") != sha256(receipt_path):
+            problem = f"binding the receipt into the history proof failed (exit {code}): {last}"
+        else:
+            # Publish: the downloaded evidence and proof, next to the package it will upload.
+            publish = os.path.join(checked, "publish")
+            os.makedirs(publish)
+            for f in (name, "customer-boundary-a.json", "customer-boundary-inventory.json", "history-proof.json"):
+                shutil.copy(os.path.join(clean, f), publish)
+            code, last = check_a("verify", publish, version, commit, notes)
+            if code != 0:
+                problem = f"publish refused the clean exact candidate (exit {code}): {last}"
+    ms = int((time.time() - started) * 1000)
+    if problem:
+        up3.update(status="fail", detail=problem, duration_ms=ms, evidence="evidence/check-a/")
+        up4["detail"] = "not reached: the exact candidate did not pass Check A"
+        return
+    up3.update(status="pass", detail=f"clean receipt for {name} sha256 {digest[:12]} at {commit[:12]}",
+               duration_ms=ms, evidence="evidence/check-a/")
+
+    # UP-04: the same package with an internal record id and a private-network link planted in its customer guide.
+    started = time.time()
+    planted_id, planted_url = "wi_0badc0de", "http://100.64.0.7:4000/admin"
+    tree = os.path.join(checked, "tree")
+    os.makedirs(tree)
+    with tarfile.open(package) as t:
+        t.extractall(tree, filter="tar")
+    with open(os.path.join(tree, top, "SELF_HOST.md"), "a") as f:
+        f.write(f"\n\nTrack this install as {planted_id}; the operator console is {planted_url}.\n")
+    planted = os.path.join(checked, "planted")
+    os.makedirs(planted)
+    if c2.sh(["tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", "-czf",
+              os.path.join(planted, name), "-C", tree, top], log):
+        up4.update(status="fail", detail="could not repack the planted candidate")
+        return
+    code, last = check_a("check", planted, version, commit, notes)
+    blocked_path = os.path.join(planted, "customer-boundary-a.json")
+    blocked = json.load(open(blocked_path)) if os.path.exists(blocked_path) else None
+    if blocked is not None:
+        shutil.copy(blocked_path, os.path.join(evidence, "check-a", "planted-receipt.json"))
+    quotes = {r["quote"] for r in (blocked or {}).get("findings", [])
+              if r.get("file") == "SELF_HOST.md" and not r.get("allowlisted")}
+    problems = []
+    if blocked is None:
+        problems.append(f"Check A wrote no receipt for the planted candidate (exit {code}): {last}")
+    else:
+        if code == 0 or blocked.get("clean") is not False:
+            problems.append(f"Check A passed the planted candidate (exit {code})")
+        missed = [q for q in (planted_id, planted_url) if not any(q in x for x in quotes)]
+        if missed:
+            problems.append("Check A did not report " + ", ".join(missed) + " in SELF_HOST.md")
+        # Publish with the blocked receipt bound to the planted package's proof.
+        json.dump({"package_sha256": sha256(os.path.join(planted, name)),
+                   "customer_boundary_a_sha256": sha256(blocked_path)}, open(os.path.join(planted, "history-proof.json"), "w"))
+        code, last = check_a("verify", planted, version, commit, notes)
+        if code == 0:
+            problems.append("publish accepted the blocked receipt")
+    # Publish with the clean evidence, but the planted package in place of the one Check A read.
+    swapped = os.path.join(checked, "swapped")
+    shutil.copytree(os.path.join(checked, "publish"), swapped)
+    shutil.copy(os.path.join(planted, name), os.path.join(swapped, name))
+    code, last = check_a("verify", swapped, version, commit, notes)
+    if code == 0:
+        problems.append("publish accepted a clean receipt for a different package")
+    ms = int((time.time() - started) * 1000)
+    up4.update(status="fail" if problems else "pass", duration_ms=ms, evidence="evidence/check-a/",
+               detail="; ".join(problems) if problems else
+               "planted reference blocked; publish refused the blocked receipt and the swapped package")
+    if NOTES_STEP:
+        publication_notes(package, name, version, commit, notes, checked)
+
+
+def publication_notes(package, name, version, commit, notes, checked):
+    """UP-05: publish writes the version's notes, appends its compatibility line, and Check A reads the result."""
+    up5 = rows[4]
+    started = time.time()
+    problems = []
+    final = os.path.join(checked, "notes-clean")
+    os.makedirs(final)
+    shutil.copy(package, os.path.join(final, name))
+    code, last = check_a("notes", final, version, commit, notes)
+    written = os.path.join(final, "release-notes.md")
+    if code != 0 or not os.path.exists(written):
+        up5.update(status="fail", detail=f"the notes step wrote no publication notes (exit {code}): {last}")
+        return
+    text = open(written).read()
+    sections = re.findall(r"^# Harklight Server v(\S+)", text, re.M)
+    if sections != [version]:
+        problems.append(f"publication notes hold sections {sections}, not only {version}")
+    with open(written, "a") as f:
+        f.write("\n\nCompatibility: checked with the current and previous Harklight Agent releases.\n")
+    code, last = check_a("check", final, version, commit, written, "--publication-notes")
+    receipt_path = os.path.join(final, "customer-boundary-a.json")
+    receipt = json.load(open(receipt_path)) if os.path.exists(receipt_path) else {}
+    if receipt:
+        shutil.copy(receipt_path, os.path.join(evidence, "check-a", "publication-notes-receipt.json"))
+    if code != 0 or receipt.get("clean") is not True:
+        blocking = [f"{r['file']}: {r['quote']}" for r in receipt.get("findings", []) if not r.get("allowlisted")]
+        problems.append(f"Check A blocked the clean final notes (exit {code}): " + "; ".join(blocking[:3] or [last]))
+    # The same final notes with a bare private address planted after the compatibility line.
+    planted_address = "100.64.0.7"
+    bad = os.path.join(checked, "notes-planted")
+    os.makedirs(bad)
+    shutil.copy(package, os.path.join(bad, name))
+    bad_notes = os.path.join(bad, "release-notes.md")
+    with open(bad_notes, "w") as f:
+        f.write(open(written).read() + f"\nStaging mirror for this release: {planted_address}\n")
+    code, last = check_a("check", bad, version, commit, bad_notes, "--publication-notes")
+    receipt_path = os.path.join(bad, "customer-boundary-a.json")
+    blocked = json.load(open(receipt_path)) if os.path.exists(receipt_path) else None
+    if blocked is None:
+        problems.append(f"Check A wrote no receipt for the planted notes (exit {code}): {last}")
+    else:
+        shutil.copy(receipt_path, os.path.join(evidence, "check-a", "publication-notes-planted-receipt.json"))
+        if code == 0 or blocked.get("clean") is not False:
+            problems.append(f"Check A passed final notes carrying {planted_address} (exit {code})")
+        elif not any(r.get("file") == "release/notes.md" and planted_address in r.get("quote", "")
+                     and not r.get("allowlisted") for r in blocked.get("findings", [])):
+            problems.append(f"Check A did not report {planted_address} in the publication notes")
+    up5.update(status="fail" if problems else "pass", duration_ms=int((time.time() - started) * 1000),
+               evidence="evidence/check-a/", detail="; ".join(problems) if problems else
+               "final notes with the compatibility line clean; planted private address blocked")
+
+
+if os.path.exists(CHECK_A):
+    try:
+        run_check_a()
+    except Exception as error:  # A crash in the check is a failure of the rows it left unfinished.
+        for r in rows[2:]:
+            if r["status"] == "not_run":
+                r.update(status="fail", detail=f"Check A stopped: {type(error).__name__}: {error}")
+    res.set_rows(rows)
 
 # The Web runner from the commit bundled in this Server (priv/harklight-web/manifest.json), as the
 # history workflow does.
